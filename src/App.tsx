@@ -1327,6 +1327,8 @@ export function App() {
 
   // --- Handlers: Fuel ---
   const handleAddFuelLog = (f: FuelLog) => {
+    const safeAccounts = asArray<FinancialAccount>(accounts);
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const updatedFuel = [f, ...fuelLogs];
     setFuelLogs(updatedFuel);
 
@@ -1339,10 +1341,45 @@ export function App() {
     });
     setVehicles(updatedVehicles);
 
-    let updatedAccounts = accounts;
-    let selectedAccountName = 'Kas Operasional Solar';
-    if (f.accountId) {
-      updatedAccounts = accounts.map(a => {
+    // Match Dana Deposit Perusahaan Rekanan
+    const veh = vehicles.find(v => v.id === f.vehicleId || v.nopol === f.nopol);
+    const matchedDeposit =
+      safeDeposits.find(d => (f.companyId && d.id === f.companyId) || (f.accountId && d.id === f.accountId)) ||
+      safeDeposits.find(d => f.companyName && d.companyName.toLowerCase() === f.companyName.toLowerCase()) ||
+      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
+
+    let updatedCompanyDeposits = safeDeposits;
+    let updatedDepObj: CompanyDeposit | undefined;
+    if (matchedDeposit && f.totalCost > 0) {
+      updatedCompanyDeposits = safeDeposits.map(dep => {
+        if (dep.id === matchedDeposit.id) {
+          const nextBal = (dep.currentBalance || 0) - f.totalCost;
+          const nextDep: CompanyDeposit = {
+            ...dep,
+            currentBalance: nextBal,
+            totalUsed: (dep.totalUsed || 0) + f.totalCost,
+            status:
+              nextBal <= 0
+                ? 'depleted'
+                : nextBal <= (dep.minimumBalanceWarning || 0)
+                ? 'warning'
+                : 'active'
+          };
+          updatedDepObj = nextDep;
+          return nextDep;
+        }
+        return dep;
+      });
+      setCompanyDeposits(updatedCompanyDeposits);
+      saveStoredCompanyDeposits(updatedCompanyDeposits);
+    }
+
+    let updatedAccounts = safeAccounts;
+    let selectedAccountName = matchedDeposit
+      ? `Deposit: ${matchedDeposit.companyName}`
+      : 'Kas Operasional Solar';
+    if (f.accountId && !matchedDeposit) {
+      updatedAccounts = safeAccounts.map(a => {
         if (a.id === f.accountId) {
           selectedAccountName = a.accountName;
           return { ...a, currentBalance: a.currentBalance - f.totalCost };
@@ -1352,89 +1389,217 @@ export function App() {
       setAccounts(updatedAccounts);
     }
 
-    // Auto-create finance expense
+    // Auto-create finance expense in Buku Kas Operasional
     const newFinance: OperationalFinance = {
-      id: 'FIN-BBM-' + Date.now().toString().slice(-4),
+      id: `FIN-BBM-${f.id}`,
       date: f.date,
       vehicleId: f.vehicleId,
       nopol: f.nopol,
+      driverId: f.driverId,
+      driverNip: f.driverNip,
       driverName: f.driverName,
       category: 'Biaya BBM / Solar',
       type: 'expense',
+      companyId: matchedDeposit?.id || f.companyId,
+      companyName: matchedDeposit?.companyName || f.companyName || veh?.ownerCompany,
       amount: f.totalCost,
-      description: `BBM ${f.fuelType} ${f.volumeLiters} Liter @ ${formatRupiah(f.pricePerLiter)} - SPBU: ${f.fuelStation || 'Umum'}`,
-      paymentMethod: f.paymentMethod || 'Cash / Uang Kas',
+      description: `BBM ${f.fuelType} ${f.volumeLiters} Liter @ ${formatRupiah(f.pricePerLiter)} - SPBU: ${f.fuelStation || 'Umum'}${matchedDeposit ? ` (Deposit: ${matchedDeposit.companyName})` : ''}`,
+      paymentMethod: f.paymentMethod || (matchedDeposit ? 'Dana Deposit Perusahaan' : 'Cash / Uang Kas'),
       status: 'approved',
       receiptNumber: f.receiptNumber,
       receiptProofUrl: f.receiptProofUrl,
-      accountId: f.accountId,
+      accountId: matchedDeposit?.id || f.accountId,
       accountName: f.accountName || selectedAccountName
     };
-    const updatedFinances = [newFinance, ...finances];
+    const updatedFinances = [newFinance, ...asArray<OperationalFinance>(finances).filter(fin => fin.id !== newFinance.id)];
     setFinances(updatedFinances);
 
     createActivityLog(
       'fuel',
       'create',
       'Input Pengisian BBM Solar',
-      `Pengisian solar ${f.nopol} oleh supir ${f.driverName} sebanyak ${f.volumeLiters}L (${formatRupiah(f.totalCost)}, Odo: ${f.odometer.toLocaleString()} KM).`,
+      `Pengisian solar ${f.nopol} oleh supir ${f.driverName} sebanyak ${f.volumeLiters}L (${formatRupiah(f.totalCost)}, Odo: ${f.odometer.toLocaleString()} KM)${matchedDeposit ? ` - Potong Deposit: ${matchedDeposit.companyName}` : ''}.`,
       f.id,
       f.nopol,
-      { volumeLiters: f.volumeLiters, totalCost: f.totalCost, odo: f.odometer, kmPerLiter: f.calculatedKmPerLiter },
+      { volumeLiters: f.volumeLiters, totalCost: f.totalCost, odo: f.odometer, kmPerLiter: f.calculatedKmPerLiter, company: matchedDeposit?.companyName },
       'success'
     );
 
-    persistAll({ vehicles: updatedVehicles, fuelLogs: updatedFuel, finances: updatedFinances, accounts: updatedAccounts });
+    persistAll({
+      vehicles: updatedVehicles,
+      fuelLogs: updatedFuel,
+      finances: updatedFinances,
+      accounts: updatedAccounts,
+      companyDeposits: updatedCompanyDeposits
+    });
     pushToGas('addFuelLog', f);
     pushToGas('addFinance', newFinance);
+    if (updatedDepObj) pushToGas('updateCompanyDeposit', updatedDepObj);
     const updatedVeh = updatedVehicles.find(v => v.id === f.vehicleId || v.nopol === f.nopol);
     if (updatedVeh) pushToGas('updateVehicle', updatedVeh);
-    if (f.accountId) {
+    if (f.accountId && !matchedDeposit) {
       const updatedAcc = updatedAccounts.find(a => a.id === f.accountId);
       if (updatedAcc) pushToGas('updateAccount', updatedAcc);
     }
-    showToast(`Pengisian BBM solar ${f.nopol} (${f.volumeLiters}L) tersimpan & kas terupdate!`);
+    showToast(`Pengisian BBM solar ${f.nopol} (${f.volumeLiters}L) tersimpan, Dana Deposit ${matchedDeposit?.companyName || ''} terpotong & Buku Kas Operasional terupdate!`);
   };
 
   const handleUpdateFuelLog = (f: FuelLog) => {
     if (!f?.id) return;
     const targetId = String(f.id).trim();
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
+    const oldLog = fuelLogs.find(item => String(item.id).trim() === targetId);
     const updated = fuelLogs.map(item => (String(item.id).trim() === targetId ? f : item));
     setFuelLogs(updated);
+
+    const veh = vehicles.find(v => v.id === f.vehicleId || v.nopol === f.nopol);
+    const oldVeh = oldLog ? vehicles.find(v => v.id === oldLog.vehicleId || v.nopol === oldLog.nopol) : undefined;
+    const oldDep = oldLog
+      ? safeDeposits.find(d => (oldLog.companyId && d.id === oldLog.companyId) || (oldLog.accountId && d.id === oldLog.accountId)) ||
+        safeDeposits.find(d => oldLog.companyName && d.companyName.toLowerCase() === oldLog.companyName.toLowerCase()) ||
+        safeDeposits.find(d => oldVeh?.ownerCompany && d.companyName.toLowerCase() === oldVeh.ownerCompany.toLowerCase())
+      : undefined;
+    const newDep =
+      safeDeposits.find(d => (f.companyId && d.id === f.companyId) || (f.accountId && d.id === f.accountId)) ||
+      safeDeposits.find(d => f.companyName && d.companyName.toLowerCase() === f.companyName.toLowerCase()) ||
+      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
+
+    let updatedCompanyDeposits = safeDeposits;
+    if (oldDep || newDep) {
+      updatedCompanyDeposits = safeDeposits.map(dep => {
+        let bal = dep.currentBalance || 0;
+        let used = dep.totalUsed || 0;
+        let changed = false;
+        if (oldDep && dep.id === oldDep.id && oldLog) {
+          bal += oldLog.totalCost || 0;
+          used = Math.max(0, used - (oldLog.totalCost || 0));
+          changed = true;
+        }
+        if (newDep && dep.id === newDep.id) {
+          bal -= f.totalCost || 0;
+          used += f.totalCost || 0;
+          changed = true;
+        }
+        if (!changed) return dep;
+        const nextDep: CompanyDeposit = {
+          ...dep,
+          currentBalance: bal,
+          totalUsed: used,
+          status:
+            bal <= 0
+              ? 'depleted'
+              : bal <= (dep.minimumBalanceWarning || 0)
+              ? 'warning'
+              : 'active'
+        };
+        pushToGas('updateCompanyDeposit', nextDep);
+        return nextDep;
+      });
+      setCompanyDeposits(updatedCompanyDeposits);
+      saveStoredCompanyDeposits(updatedCompanyDeposits);
+    }
+
+    // Update linked finance record in Buku Kas Operasional
+    const linkedFinanceId = `FIN-BBM-${targetId}`;
+    const linkedFinance: OperationalFinance = {
+      id: linkedFinanceId,
+      date: f.date,
+      vehicleId: f.vehicleId,
+      nopol: f.nopol,
+      driverId: f.driverId,
+      driverNip: f.driverNip,
+      driverName: f.driverName,
+      category: 'Biaya BBM / Solar',
+      type: 'expense',
+      companyId: newDep?.id || f.companyId,
+      companyName: newDep?.companyName || f.companyName || veh?.ownerCompany,
+      amount: f.totalCost,
+      description: `BBM ${f.fuelType} ${f.volumeLiters} Liter @ ${formatRupiah(f.pricePerLiter)} - SPBU: ${f.fuelStation || 'Umum'}${newDep ? ` (Deposit: ${newDep.companyName})` : ''}`,
+      paymentMethod: f.paymentMethod || 'Dana Deposit Perusahaan',
+      status: 'approved',
+      receiptNumber: f.receiptNumber,
+      receiptProofUrl: f.receiptProofUrl,
+      accountId: newDep?.id || f.accountId,
+      accountName: newDep ? `Deposit: ${newDep.companyName}` : f.accountName || 'Kas Operasional Solar'
+    };
+    const existingFin = asArray<OperationalFinance>(finances).some(fin => fin.id === linkedFinanceId);
+    const updatedFinances = existingFin
+      ? asArray<OperationalFinance>(finances).map(fin => (fin.id === linkedFinanceId ? linkedFinance : fin))
+      : [linkedFinance, ...asArray<OperationalFinance>(finances)];
+    setFinances(updatedFinances);
+
     createActivityLog(
       'fuel',
       'update',
       'Ubah Data Pengisian Solar',
-      `Pembaruan log BBM unit ${f.nopol} (${f.volumeLiters}L).`,
+      `Pembaruan log BBM unit ${f.nopol} (${f.volumeLiters}L, ${formatRupiah(f.totalCost)}).`,
       f.id,
       f.nopol,
       undefined,
       'primary'
     );
-    persistAll({ fuelLogs: updated });
+    persistAll({ fuelLogs: updated, finances: updatedFinances, companyDeposits: updatedCompanyDeposits });
     pushToGas('updateFuelLog', f);
-    showToast(`Log BBM solar ${f.nopol} berhasil diperbarui!`);
+    pushToGas(existingFin ? 'updateFinance' : 'addFinance', linkedFinance);
+    showToast(`Log BBM solar ${f.nopol} & Buku Kas Operasional berhasil diperbarui!`);
   };
 
   const handleDeleteFuelLog = (id: string) => {
     const targetId = String(id || '').trim();
     if (!targetId) return;
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const target = fuelLogs.find(f => String(f.id).trim() === targetId);
     const updated = fuelLogs.filter(f => String(f.id).trim() !== targetId);
     setFuelLogs(updated);
+
+    let updatedCompanyDeposits = safeDeposits;
+    if (target && target.totalCost > 0) {
+      const veh = vehicles.find(v => v.id === target.vehicleId || v.nopol === target.nopol);
+      const matchedDep =
+        safeDeposits.find(d => (target.companyId && d.id === target.companyId) || (target.accountId && d.id === target.accountId)) ||
+        safeDeposits.find(d => target.companyName && d.companyName.toLowerCase() === target.companyName.toLowerCase()) ||
+        safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
+
+      if (matchedDep) {
+        updatedCompanyDeposits = safeDeposits.map(dep => {
+          if (dep.id === matchedDep.id) {
+            const nextBal = (dep.currentBalance || 0) + target.totalCost;
+            const nextDep: CompanyDeposit = {
+              ...dep,
+              currentBalance: nextBal,
+              totalUsed: Math.max(0, (dep.totalUsed || 0) - target.totalCost),
+              status: nextBal <= (dep.minimumBalanceWarning || 0) ? 'warning' : 'active'
+            };
+            pushToGas('updateCompanyDeposit', nextDep);
+            return nextDep;
+          }
+          return dep;
+        });
+        setCompanyDeposits(updatedCompanyDeposits);
+        saveStoredCompanyDeposits(updatedCompanyDeposits);
+      }
+    }
+
+    const linkedFinanceId = `FIN-BBM-${targetId}`;
+    const updatedFinances = asArray<OperationalFinance>(finances).filter(
+      fin => String(fin.id).trim() !== linkedFinanceId
+    );
+    setFinances(updatedFinances);
+
     createActivityLog(
       'fuel',
       'delete',
       'Hapus Log Pengisian Solar',
-      `Penghapusan log pengisian solar unit ${target?.nopol || targetId}.`,
+      `Penghapusan log pengisian solar unit ${target?.nopol || targetId} & pengembalian saldo deposit.`,
       targetId,
       target?.nopol || targetId,
       undefined,
       'danger'
     );
-    persistAll({ fuelLogs: updated });
+    persistAll({ fuelLogs: updated, finances: updatedFinances, companyDeposits: updatedCompanyDeposits });
     pushToGas('deleteFuelLog', { id: targetId });
-    showToast(`Log BBM ${target?.nopol || targetId} dihapus`, 'info');
+    pushToGas('deleteFinance', { id: linkedFinanceId });
+    showToast(`Log BBM ${target?.nopol || targetId} dihapus & saldo deposit dikembalikan`, 'info');
   };
 
   // --- Handlers: Finance ---
@@ -2678,6 +2843,7 @@ export function App() {
 
   // --- Handlers: Trip Sheet (Surat Jalan & Perjalanan) ---
   const handleAddTripSheet = (ts: TripSheet) => {
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const updatedTripSheets = [ts, ...tripSheets];
     setTripSheets(updatedTripSheets);
     saveStoredTripSheets(updatedTripSheets);
@@ -2695,11 +2861,122 @@ export function App() {
       setVehicles(updatedVehicles);
     }
 
+    // Match Dana Deposit Perusahaan Rekanan
+    const veh = vehicles.find(v => v.id === ts.vehicleId || v.nopol === ts.nopol);
+    const matchedDeposit =
+      safeDeposits.find(d => (ts.companyId && d.id === ts.companyId) || (ts.pocketAccountId && d.id === ts.pocketAccountId)) ||
+      safeDeposits.find(d => ts.companyName && d.companyName.toLowerCase() === ts.companyName.toLowerCase()) ||
+      safeDeposits.find(d => ts.ownerCompany && d.companyName.toLowerCase() === ts.ownerCompany.toLowerCase()) ||
+      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase()) ||
+      safeDeposits.find(d => ts.clientCompany && d.companyName.toLowerCase() === ts.clientCompany.toLowerCase());
+
+    let updatedCompanyDeposits = safeDeposits;
+    let updatedDepObj: CompanyDeposit | undefined;
+    if (matchedDeposit && ts.totalPocketDisbursed > 0 && ts.pocketSettlementStatus !== 'pending') {
+      updatedCompanyDeposits = safeDeposits.map(dep => {
+        if (dep.id === matchedDeposit.id) {
+          const nextBal = (dep.currentBalance || 0) - ts.totalPocketDisbursed;
+          const nextDep: CompanyDeposit = {
+            ...dep,
+            currentBalance: nextBal,
+            totalUsed: (dep.totalUsed || 0) + ts.totalPocketDisbursed,
+            status:
+              nextBal <= 0
+                ? 'depleted'
+                : nextBal <= (dep.minimumBalanceWarning || 0)
+                ? 'warning'
+                : 'active'
+          };
+          updatedDepObj = nextDep;
+          return nextDep;
+        }
+        return dep;
+      });
+      setCompanyDeposits(updatedCompanyDeposits);
+      saveStoredCompanyDeposits(updatedCompanyDeposits);
+    }
+
+    // Synchronize Uang Saku Driver to Buku Kas Operasional (finances) & Arus Kas Saku Driver (pocketFlows)
+    let updatedFinances = asArray<OperationalFinance>(finances);
+    let updatedPocketFlows = asArray<DriverPocketCashFlow>(pocketFlows);
+    if (ts.totalPocketDisbursed > 0 && ts.pocketSettlementStatus !== 'pending') {
+      const linkedFinance: OperationalFinance = {
+        id: `FIN-TS-${ts.id}`,
+        date: ts.departureDate,
+        vehicleId: ts.vehicleId,
+        nopol: ts.nopol,
+        driverId: ts.driverId,
+        driverNip: ts.driverNip,
+        driverName: ts.driverName,
+        handoverBy: ts.dispatcherName || 'Kasir Operasional',
+        receivedBy: ts.driverName,
+        category: 'Uang Jalan / Sangu Supir',
+        type: 'expense',
+        companyId: matchedDeposit?.id || ts.companyId,
+        companyName: matchedDeposit?.companyName || ts.companyName || ts.ownerCompany,
+        amount: ts.totalPocketDisbursed,
+        tripCode: ts.tripNumber,
+        description: `Pencairan Uang Saku & Biaya Trip Sheet (${ts.tripNumber} / ${ts.suratJalanNumber}) - Rute: ${ts.originLocation} -> ${ts.destinationLocation}${matchedDeposit ? ` (Deposit: ${matchedDeposit.companyName})` : ''}`,
+        paymentMethod: 'Dana Deposit Perusahaan',
+        status: 'approved',
+        receiptNumber: ts.suratJalanNumber || ts.tripNumber,
+        receiptProofUrl: ts.tripProofUrl,
+        accountId: matchedDeposit?.id || ts.pocketAccountId,
+        accountName: matchedDeposit ? `Deposit: ${matchedDeposit.companyName}` : ts.pocketAccountName || 'Dana Deposit Perusahaan'
+      };
+      updatedFinances = [linkedFinance, ...updatedFinances.filter(f => f.id !== linkedFinance.id)];
+      setFinances(updatedFinances);
+      pushToGas('addFinance', linkedFinance);
+
+      const linkedPocket: DriverPocketCashFlow = {
+        id: `PKT-TS-${ts.id}`,
+        tripSheetId: ts.id,
+        tripCode: ts.tripNumber,
+        date: ts.departureDate,
+        driverId: ts.driverId,
+        driverNip: ts.driverNip,
+        driverName: ts.driverName,
+        driverPhone: ts.driverPhone,
+        helperName: ts.helperName,
+        disbursedBy: ts.dispatcherName || 'Kasir Operasional',
+        receivedBy: ts.driverName,
+        vehicleId: ts.vehicleId,
+        nopol: ts.nopol,
+        ownerCompany: matchedDeposit?.companyName || ts.companyName || ts.ownerCompany,
+        originLocation: ts.originLocation,
+        destinationLocation: ts.destinationLocation,
+        driverAllowance: ts.driverPocketMoney || 0,
+        helperAllowance: ts.helperPocketMoney || 0,
+        fuelAllowance: ts.fuelBudget || 0,
+        tollAllowance: ts.tollBudget || 0,
+        loadingUnloadingCost: 0,
+        parkingAndWeighCost: ts.otherTripBudget || 0,
+        emergencyFund: 0,
+        totalGiven: ts.totalPocketDisbursed,
+        actualExpense: ts.actualTripExpense || ts.totalPocketDisbursed,
+        remainingBalance: ts.pocketRemainingBalance ?? 0,
+        status: ts.pocketSettlementStatus === 'settled' ? 'settled' : 'disbursed',
+        accountId: matchedDeposit?.id || ts.pocketAccountId || '',
+        accountName: matchedDeposit ? `Deposit: ${matchedDeposit.companyName}` : ts.pocketAccountName || 'Dana Deposit Perusahaan',
+        sourceCompanyId: matchedDeposit?.id || ts.companyId,
+        sourceCompanyName: matchedDeposit?.companyName || ts.companyName || ts.ownerCompany,
+        sourceAccountType: 'deposit',
+        paymentMethod: 'Dana Deposit Perusahaan',
+        notes: ts.notes,
+        receiptProofUrl: ts.tripProofUrl,
+        createdAt: ts.createdAt || new Date().toISOString().slice(0, 10)
+      };
+      updatedPocketFlows = [linkedPocket, ...updatedPocketFlows.filter(p => p.id !== linkedPocket.id)];
+      setPocketFlows(updatedPocketFlows);
+      saveStoredPocketFlows(updatedPocketFlows);
+      pushToGas('addPocketFlow', linkedPocket);
+    }
+
     createActivityLog(
       'tripsheet',
       'create',
       'Terbitkan Trip Sheet & Surat Jalan',
-      `Penerbitan ${ts.tripNumber} (${ts.suratJalanNumber}) unit ${ts.nopol} Supir: ${ts.driverName} Rute: ${ts.originLocation} -> ${ts.destinationLocation} (Muatan: ${ts.cargoDescription}).`,
+      `Penerbitan ${ts.tripNumber} (${ts.suratJalanNumber}) unit ${ts.nopol} Supir: ${ts.driverName} Rute: ${ts.originLocation} -> ${ts.destinationLocation} (Uang Saku: ${formatRupiah(ts.totalPocketDisbursed)} - Deposit: ${matchedDeposit?.companyName || ts.companyName || '-'}).`,
       ts.id,
       ts.tripNumber,
       {
@@ -2707,19 +2984,29 @@ export function App() {
         driver: ts.driverName,
         origin: ts.originLocation,
         dest: ts.destinationLocation,
-        pocketMoney: ts.totalPocketDisbursed
+        pocketMoney: ts.totalPocketDisbursed,
+        company: matchedDeposit?.companyName
       },
       'success'
     );
 
-    persistAll({ vehicles: updatedVehicles, tripSheets: updatedTripSheets });
+    persistAll({
+      vehicles: updatedVehicles,
+      tripSheets: updatedTripSheets,
+      companyDeposits: updatedCompanyDeposits,
+      finances: updatedFinances,
+      pocketFlows: updatedPocketFlows
+    });
     pushToGas('addTripSheet', ts);
-    showToast(`Trip Sheet ${ts.tripNumber} (${ts.nopol}) berhasil diterbitkan!`);
+    if (updatedDepObj) pushToGas('updateCompanyDeposit', updatedDepObj);
+    showToast(`Trip Sheet ${ts.tripNumber} (${ts.nopol}) diterbitkan! Dana Deposit ${matchedDeposit?.companyName || ''} terpotong & Buku Kas Operasional terupdate.`);
   };
 
   const handleUpdateTripSheet = (ts: TripSheet) => {
     if (!ts?.id) return;
     const targetId = String(ts.id).trim();
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
+    const oldTrip = tripSheets.find(item => String(item.id).trim() === targetId);
     const updated = tripSheets.map(item => (String(item.id).trim() === targetId ? ts : item));
     setTripSheets(updated);
     saveStoredTripSheets(updated);
@@ -2736,6 +3023,89 @@ export function App() {
       setVehicles(updatedVehicles);
     }
 
+    const veh = vehicles.find(v => v.id === ts.vehicleId || v.nopol === ts.nopol);
+    const oldVeh = oldTrip ? vehicles.find(v => v.id === oldTrip.vehicleId || v.nopol === oldTrip.nopol) : undefined;
+    const oldDep = oldTrip
+      ? safeDeposits.find(d => (oldTrip.companyId && d.id === oldTrip.companyId) || (oldTrip.pocketAccountId && d.id === oldTrip.pocketAccountId)) ||
+        safeDeposits.find(d => oldTrip.companyName && d.companyName.toLowerCase() === oldTrip.companyName.toLowerCase()) ||
+        safeDeposits.find(d => oldVeh?.ownerCompany && d.companyName.toLowerCase() === oldVeh.ownerCompany.toLowerCase())
+      : undefined;
+    const newDep =
+      safeDeposits.find(d => (ts.companyId && d.id === ts.companyId) || (ts.pocketAccountId && d.id === ts.pocketAccountId)) ||
+      safeDeposits.find(d => ts.companyName && d.companyName.toLowerCase() === ts.companyName.toLowerCase()) ||
+      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
+
+    let updatedCompanyDeposits = safeDeposits;
+    if (oldDep || newDep) {
+      updatedCompanyDeposits = safeDeposits.map(dep => {
+        let bal = dep.currentBalance || 0;
+        let used = dep.totalUsed || 0;
+        let changed = false;
+        if (oldDep && dep.id === oldDep.id && oldTrip && oldTrip.pocketSettlementStatus !== 'pending') {
+          bal += oldTrip.totalPocketDisbursed || 0;
+          used = Math.max(0, used - (oldTrip.totalPocketDisbursed || 0));
+          changed = true;
+        }
+        if (newDep && dep.id === newDep.id && ts.pocketSettlementStatus !== 'pending') {
+          bal -= ts.totalPocketDisbursed || 0;
+          used += ts.totalPocketDisbursed || 0;
+          changed = true;
+        }
+        if (!changed) return dep;
+        const nextDep: CompanyDeposit = {
+          ...dep,
+          currentBalance: bal,
+          totalUsed: used,
+          status:
+            bal <= 0
+              ? 'depleted'
+              : bal <= (dep.minimumBalanceWarning || 0)
+              ? 'warning'
+              : 'active'
+        };
+        pushToGas('updateCompanyDeposit', nextDep);
+        return nextDep;
+      });
+      setCompanyDeposits(updatedCompanyDeposits);
+      saveStoredCompanyDeposits(updatedCompanyDeposits);
+    }
+
+    // Update linked finance record in Buku Kas Operasional
+    const linkedFinanceId = `FIN-TS-${targetId}`;
+    let updatedFinances = asArray<OperationalFinance>(finances);
+    if (ts.totalPocketDisbursed > 0 && ts.pocketSettlementStatus !== 'pending') {
+      const linkedFinance: OperationalFinance = {
+        id: linkedFinanceId,
+        date: ts.departureDate,
+        vehicleId: ts.vehicleId,
+        nopol: ts.nopol,
+        driverId: ts.driverId,
+        driverNip: ts.driverNip,
+        driverName: ts.driverName,
+        handoverBy: ts.dispatcherName || 'Kasir Operasional',
+        receivedBy: ts.driverName,
+        category: 'Uang Jalan / Sangu Supir',
+        type: 'expense',
+        companyId: newDep?.id || ts.companyId,
+        companyName: newDep?.companyName || ts.companyName || ts.ownerCompany,
+        amount: ts.totalPocketDisbursed,
+        tripCode: ts.tripNumber,
+        description: `Pencairan Uang Saku & Biaya Trip Sheet (${ts.tripNumber} / ${ts.suratJalanNumber}) - Rute: ${ts.originLocation} -> ${ts.destinationLocation}${newDep ? ` (Deposit: ${newDep.companyName})` : ''}`,
+        paymentMethod: 'Dana Deposit Perusahaan',
+        status: 'approved',
+        receiptNumber: ts.suratJalanNumber || ts.tripNumber,
+        receiptProofUrl: ts.tripProofUrl,
+        accountId: newDep?.id || ts.pocketAccountId,
+        accountName: newDep ? `Deposit: ${newDep.companyName}` : ts.pocketAccountName || 'Dana Deposit Perusahaan'
+      };
+      const exists = updatedFinances.some(f => f.id === linkedFinanceId);
+      updatedFinances = exists
+        ? updatedFinances.map(f => (f.id === linkedFinanceId ? linkedFinance : f))
+        : [linkedFinance, ...updatedFinances];
+      setFinances(updatedFinances);
+      pushToGas(exists ? 'updateFinance' : 'addFinance', linkedFinance);
+    }
+
     createActivityLog(
       'tripsheet',
       'update',
@@ -2747,33 +3117,87 @@ export function App() {
       'primary'
     );
 
-    persistAll({ vehicles: updatedVehicles, tripSheets: updated });
+    persistAll({
+      vehicles: updatedVehicles,
+      tripSheets: updated,
+      companyDeposits: updatedCompanyDeposits,
+      finances: updatedFinances
+    });
     pushToGas('updateTripSheet', ts);
-    showToast(`Data Trip Sheet ${ts.tripNumber} berhasil diperbarui!`);
+    showToast(`Data Trip Sheet ${ts.tripNumber} & Buku Kas Operasional berhasil diperbarui!`);
   };
 
   const handleDeleteTripSheet = (id: string) => {
     const targetId = String(id || '').trim();
     if (!targetId) return;
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const target = tripSheets.find(t => String(t.id).trim() === targetId);
     const updated = tripSheets.filter(t => String(t.id).trim() !== targetId);
     setTripSheets(updated);
     saveStoredTripSheets(updated);
 
+    let updatedCompanyDeposits = safeDeposits;
+    if (target && target.totalPocketDisbursed > 0 && target.pocketSettlementStatus !== 'pending') {
+      const veh = vehicles.find(v => v.id === target.vehicleId || v.nopol === target.nopol);
+      const matchedDep =
+        safeDeposits.find(d => (target.companyId && d.id === target.companyId) || (target.pocketAccountId && d.id === target.pocketAccountId)) ||
+        safeDeposits.find(d => target.companyName && d.companyName.toLowerCase() === target.companyName.toLowerCase()) ||
+        safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
+
+      if (matchedDep) {
+        updatedCompanyDeposits = safeDeposits.map(dep => {
+          if (dep.id === matchedDep.id) {
+            const nextBal = (dep.currentBalance || 0) + target.totalPocketDisbursed;
+            const nextDep: CompanyDeposit = {
+              ...dep,
+              currentBalance: nextBal,
+              totalUsed: Math.max(0, (dep.totalUsed || 0) - target.totalPocketDisbursed),
+              status: nextBal <= (dep.minimumBalanceWarning || 0) ? 'warning' : 'active'
+            };
+            pushToGas('updateCompanyDeposit', nextDep);
+            return nextDep;
+          }
+          return dep;
+        });
+        setCompanyDeposits(updatedCompanyDeposits);
+        saveStoredCompanyDeposits(updatedCompanyDeposits);
+      }
+    }
+
+    const linkedFinanceId = `FIN-TS-${targetId}`;
+    const updatedFinances = asArray<OperationalFinance>(finances).filter(
+      f => String(f.id).trim() !== linkedFinanceId
+    );
+    setFinances(updatedFinances);
+
+    const linkedPocketId = `PKT-TS-${targetId}`;
+    const updatedPocketFlows = asArray<DriverPocketCashFlow>(pocketFlows).filter(
+      p => String(p.id).trim() !== linkedPocketId
+    );
+    setPocketFlows(updatedPocketFlows);
+    saveStoredPocketFlows(updatedPocketFlows);
+
     createActivityLog(
       'tripsheet',
       'delete',
       'Hapus Trip Sheet',
-      `Penghapusan trip sheet ${target?.tripNumber || targetId} unit ${target?.nopol || '-'}.`,
+      `Penghapusan trip sheet ${target?.tripNumber || targetId} unit ${target?.nopol || '-'} & pengembalian saldo deposit.`,
       targetId,
       target?.tripNumber || targetId,
       undefined,
       'danger'
     );
 
-    persistAll({ tripSheets: updated });
+    persistAll({
+      tripSheets: updated,
+      companyDeposits: updatedCompanyDeposits,
+      finances: updatedFinances,
+      pocketFlows: updatedPocketFlows
+    });
     pushToGas('deleteTripSheet', { id: targetId });
-    showToast(`Trip Sheet ${target?.tripNumber || targetId} berhasil dihapus`, 'info');
+    pushToGas('deleteFinance', { id: linkedFinanceId });
+    pushToGas('deletePocketFlow', { id: linkedPocketId });
+    showToast(`Trip Sheet ${target?.tripNumber || targetId} berhasil dihapus & saldo deposit dikembalikan`, 'info');
   };
 
   // --- Handlers: Arus Kas Peralatan & Perlengkapan Armada ---
@@ -3229,6 +3653,8 @@ export function App() {
 
   // --- Handlers: Maintenance ---
   const handleAddMaintenance = (m: MaintenanceRecord) => {
+    const safeAccounts = asArray<FinancialAccount>(accounts);
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const updatedMaint = [m, ...maintenance];
     setMaintenance(updatedMaint);
 
@@ -3238,17 +3664,52 @@ export function App() {
           ...v,
           lastServiceDate: m.serviceDate,
           lastServiceKm: m.odometerAtService,
-          status: m.status === 'in_progress' ? ('in_shop' as const) : v.status
+          status: m.status === 'in_progress' ? ('maintenance' as const) : v.status
         };
       }
       return v;
     });
     setVehicles(updatedVehicles);
 
-    let updatedAccounts = accounts;
-    let selectedAccountName = 'Kas Utama Bengkel';
-    if (m.accountId && m.status === 'completed') {
-      updatedAccounts = accounts.map(a => {
+    // Match Dana Deposit Perusahaan Rekanan
+    const veh = vehicles.find(v => v.id === m.vehicleId || v.nopol === m.nopol);
+    const matchedDeposit =
+      safeDeposits.find(d => (m.companyId && d.id === m.companyId) || (m.accountId && d.id === m.accountId)) ||
+      safeDeposits.find(d => m.companyName && d.companyName.toLowerCase() === m.companyName.toLowerCase()) ||
+      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
+
+    let updatedCompanyDeposits = safeDeposits;
+    let updatedDepObj: CompanyDeposit | undefined;
+    if (matchedDeposit && m.totalCost > 0) {
+      updatedCompanyDeposits = safeDeposits.map(dep => {
+        if (dep.id === matchedDeposit.id) {
+          const nextBal = (dep.currentBalance || 0) - m.totalCost;
+          const nextDep: CompanyDeposit = {
+            ...dep,
+            currentBalance: nextBal,
+            totalUsed: (dep.totalUsed || 0) + m.totalCost,
+            status:
+              nextBal <= 0
+                ? 'depleted'
+                : nextBal <= (dep.minimumBalanceWarning || 0)
+                ? 'warning'
+                : 'active'
+          };
+          updatedDepObj = nextDep;
+          return nextDep;
+        }
+        return dep;
+      });
+      setCompanyDeposits(updatedCompanyDeposits);
+      saveStoredCompanyDeposits(updatedCompanyDeposits);
+    }
+
+    let updatedAccounts = safeAccounts;
+    let selectedAccountName = matchedDeposit
+      ? `Deposit: ${matchedDeposit.companyName}`
+      : 'Kas Utama Bengkel';
+    if (m.accountId && !matchedDeposit) {
+      updatedAccounts = safeAccounts.map(a => {
         if (a.id === m.accountId) {
           selectedAccountName = a.accountName;
           return { ...a, currentBalance: a.currentBalance - m.totalCost };
@@ -3258,26 +3719,33 @@ export function App() {
       setAccounts(updatedAccounts);
     }
 
-    let nextFinances = finances;
-    if (m.status === 'completed' && m.totalCost > 0) {
+    // Automatically synchronize service history to Buku Kas Operasional
+    let nextFinances = asArray<OperationalFinance>(finances);
+    let createdFinance: OperationalFinance | undefined;
+    if (m.totalCost > 0) {
       const newFinance: OperationalFinance = {
-        id: 'FIN-SRV-' + Date.now().toString().slice(-4),
+        id: `FIN-SRV-${m.id}`,
         date: m.serviceDate,
         vehicleId: m.vehicleId,
         nopol: m.nopol,
-        driverName: 'Mekanik Bengkel',
-        category: 'Perawatan & Bengkel',
+        driverId: m.driverId,
+        driverNip: m.driverNip,
+        driverName: m.driverName || 'Mekanik Bengkel',
+        category: 'Biaya Perawatan & Sparepart',
         type: 'expense',
+        companyId: matchedDeposit?.id || m.companyId,
+        companyName: matchedDeposit?.companyName || m.companyName || veh?.ownerCompany,
         amount: m.totalCost,
-        description: `SPK Servis Bengkel ${m.nopol} - ${m.serviceType}: ${m.workshopName}`,
-        paymentMethod: m.accountId ? 'Transfer' : 'Cash',
+        description: `SPK Servis Bengkel ${m.nopol} (${m.workOrderNumber}) - ${m.serviceType}: ${m.workshopName}${matchedDeposit ? ` (Deposit: ${matchedDeposit.companyName})` : ''}`,
+        paymentMethod: matchedDeposit ? 'Dana Deposit Perusahaan' : m.accountId ? 'Transfer' : 'Cash / Uang Kas',
         status: 'approved',
         receiptNumber: m.workOrderNumber,
         receiptProofUrl: m.receiptProofUrl,
-        accountId: m.accountId,
-        accountName: selectedAccountName
+        accountId: matchedDeposit?.id || m.accountId,
+        accountName: m.accountName || selectedAccountName
       };
-      nextFinances = [newFinance, ...finances];
+      createdFinance = newFinance;
+      nextFinances = [newFinance, ...nextFinances.filter(f => f.id !== newFinance.id)];
       setFinances(nextFinances);
     }
 
@@ -3285,23 +3753,113 @@ export function App() {
       'maintenance',
       'create',
       'SPK Servis Bengkel Baru',
-      `Penerbitan SPK servis ${m.serviceType} unit ${m.nopol} di ${m.workshopName} (${formatRupiah(m.totalCost)}).`,
+      `Penerbitan SPK servis ${m.serviceType} unit ${m.nopol} di ${m.workshopName} (${formatRupiah(m.totalCost)})${matchedDeposit ? ` - Potong Deposit: ${matchedDeposit.companyName}` : ''}.`,
       m.id,
       m.nopol,
-      { workshop: m.workshopName, totalCost: m.totalCost, status: m.status },
+      { workshop: m.workshopName, totalCost: m.totalCost, status: m.status, company: matchedDeposit?.companyName },
       'success'
     );
 
-    persistAll({ vehicles: updatedVehicles, finances: nextFinances, maintenance: updatedMaint, accounts: updatedAccounts });
+    persistAll({
+      vehicles: updatedVehicles,
+      finances: nextFinances,
+      maintenance: updatedMaint,
+      accounts: updatedAccounts,
+      companyDeposits: updatedCompanyDeposits
+    });
     pushToGas('addMaintenance', m);
-    showToast(`SPK Perawatan ${m.nopol} (${formatRupiah(m.totalCost)}) tersimpan!`);
+    if (createdFinance) pushToGas('addFinance', createdFinance);
+    if (updatedDepObj) pushToGas('updateCompanyDeposit', updatedDepObj);
+    showToast(`SPK Perawatan ${m.nopol} (${formatRupiah(m.totalCost)}) tersimpan, Dana Deposit ${matchedDeposit?.companyName || ''} terpotong & Buku Kas Operasional terupdate!`);
   };
 
   const handleUpdateMaintenance = (m: MaintenanceRecord) => {
     if (!m?.id) return;
     const targetId = String(m.id).trim();
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
+    const oldMaint = maintenance.find(item => String(item.id).trim() === targetId);
     const updated = maintenance.map(item => (String(item.id).trim() === targetId ? m : item));
     setMaintenance(updated);
+
+    const veh = vehicles.find(v => v.id === m.vehicleId || v.nopol === m.nopol);
+    const oldVeh = oldMaint ? vehicles.find(v => v.id === oldMaint.vehicleId || v.nopol === oldMaint.nopol) : undefined;
+    const oldDep = oldMaint
+      ? safeDeposits.find(d => (oldMaint.companyId && d.id === oldMaint.companyId) || (oldMaint.accountId && d.id === oldMaint.accountId)) ||
+        safeDeposits.find(d => oldMaint.companyName && d.companyName.toLowerCase() === oldMaint.companyName.toLowerCase()) ||
+        safeDeposits.find(d => oldVeh?.ownerCompany && d.companyName.toLowerCase() === oldVeh.ownerCompany.toLowerCase())
+      : undefined;
+    const newDep =
+      safeDeposits.find(d => (m.companyId && d.id === m.companyId) || (m.accountId && d.id === m.accountId)) ||
+      safeDeposits.find(d => m.companyName && d.companyName.toLowerCase() === m.companyName.toLowerCase()) ||
+      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
+
+    let updatedCompanyDeposits = safeDeposits;
+    if (oldDep || newDep) {
+      updatedCompanyDeposits = safeDeposits.map(dep => {
+        let bal = dep.currentBalance || 0;
+        let used = dep.totalUsed || 0;
+        let changed = false;
+        if (oldDep && dep.id === oldDep.id && oldMaint) {
+          bal += oldMaint.totalCost || 0;
+          used = Math.max(0, used - (oldMaint.totalCost || 0));
+          changed = true;
+        }
+        if (newDep && dep.id === newDep.id) {
+          bal -= m.totalCost || 0;
+          used += m.totalCost || 0;
+          changed = true;
+        }
+        if (!changed) return dep;
+        const nextDep: CompanyDeposit = {
+          ...dep,
+          currentBalance: bal,
+          totalUsed: used,
+          status:
+            bal <= 0
+              ? 'depleted'
+              : bal <= (dep.minimumBalanceWarning || 0)
+              ? 'warning'
+              : 'active'
+        };
+        pushToGas('updateCompanyDeposit', nextDep);
+        return nextDep;
+      });
+      setCompanyDeposits(updatedCompanyDeposits);
+      saveStoredCompanyDeposits(updatedCompanyDeposits);
+    }
+
+    const linkedFinanceId = `FIN-SRV-${targetId}`;
+    let updatedFinances = asArray<OperationalFinance>(finances);
+    if (m.totalCost > 0) {
+      const linkedFinance: OperationalFinance = {
+        id: linkedFinanceId,
+        date: m.serviceDate,
+        vehicleId: m.vehicleId,
+        nopol: m.nopol,
+        driverId: m.driverId,
+        driverNip: m.driverNip,
+        driverName: m.driverName || 'Mekanik Bengkel',
+        category: 'Biaya Perawatan & Sparepart',
+        type: 'expense',
+        companyId: newDep?.id || m.companyId,
+        companyName: newDep?.companyName || m.companyName || veh?.ownerCompany,
+        amount: m.totalCost,
+        description: `SPK Servis Bengkel ${m.nopol} (${m.workOrderNumber}) - ${m.serviceType}: ${m.workshopName}${newDep ? ` (Deposit: ${newDep.companyName})` : ''}`,
+        paymentMethod: 'Dana Deposit Perusahaan',
+        status: 'approved',
+        receiptNumber: m.workOrderNumber,
+        receiptProofUrl: m.receiptProofUrl,
+        accountId: newDep?.id || m.accountId,
+        accountName: newDep ? `Deposit: ${newDep.companyName}` : m.accountName || 'Kas Utama Bengkel'
+      };
+      const exists = updatedFinances.some(f => f.id === linkedFinanceId);
+      updatedFinances = exists
+        ? updatedFinances.map(f => (f.id === linkedFinanceId ? linkedFinance : f))
+        : [linkedFinance, ...updatedFinances];
+      setFinances(updatedFinances);
+      pushToGas(exists ? 'updateFinance' : 'addFinance', linkedFinance);
+    }
+
     createActivityLog(
       'maintenance',
       'update',
@@ -3312,30 +3870,75 @@ export function App() {
       undefined,
       'primary'
     );
-    persistAll({ maintenance: updated });
+    persistAll({
+      maintenance: updated,
+      finances: updatedFinances,
+      companyDeposits: updatedCompanyDeposits
+    });
     pushToGas('updateMaintenance', m);
-    showToast('Data perawatan berhasil diperbarui!');
+    showToast('Data perawatan & Buku Kas Operasional berhasil diperbarui!');
   };
 
   const handleDeleteMaintenance = (id: string) => {
     const targetId = String(id || '').trim();
     if (!targetId) return;
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const target = maintenance.find(m => String(m.id).trim() === targetId);
     const updated = maintenance.filter(m => String(m.id).trim() !== targetId);
     setMaintenance(updated);
+
+    let updatedCompanyDeposits = safeDeposits;
+    if (target && target.totalCost > 0) {
+      const veh = vehicles.find(v => v.id === target.vehicleId || v.nopol === target.nopol);
+      const matchedDep =
+        safeDeposits.find(d => (target.companyId && d.id === target.companyId) || (target.accountId && d.id === target.accountId)) ||
+        safeDeposits.find(d => target.companyName && d.companyName.toLowerCase() === target.companyName.toLowerCase()) ||
+        safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
+
+      if (matchedDep) {
+        updatedCompanyDeposits = safeDeposits.map(dep => {
+          if (dep.id === matchedDep.id) {
+            const nextBal = (dep.currentBalance || 0) + target.totalCost;
+            const nextDep: CompanyDeposit = {
+              ...dep,
+              currentBalance: nextBal,
+              totalUsed: Math.max(0, (dep.totalUsed || 0) - target.totalCost),
+              status: nextBal <= (dep.minimumBalanceWarning || 0) ? 'warning' : 'active'
+            };
+            pushToGas('updateCompanyDeposit', nextDep);
+            return nextDep;
+          }
+          return dep;
+        });
+        setCompanyDeposits(updatedCompanyDeposits);
+        saveStoredCompanyDeposits(updatedCompanyDeposits);
+      }
+    }
+
+    const linkedFinanceId = `FIN-SRV-${targetId}`;
+    const updatedFinances = asArray<OperationalFinance>(finances).filter(
+      f => String(f.id).trim() !== linkedFinanceId
+    );
+    setFinances(updatedFinances);
+
     createActivityLog(
       'maintenance',
       'delete',
       'Hapus SPK Perawatan',
-      `Penghapusan data servis bengkel ${target?.nopol || targetId}.`,
+      `Penghapusan data servis bengkel ${target?.nopol || targetId} & pengembalian saldo deposit.`,
       targetId,
       target?.nopol || targetId,
       undefined,
       'danger'
     );
-    persistAll({ maintenance: updated });
+    persistAll({
+      maintenance: updated,
+      finances: updatedFinances,
+      companyDeposits: updatedCompanyDeposits
+    });
     pushToGas('deleteMaintenance', { id: targetId });
-    showToast('Data perawatan dihapus', 'info');
+    pushToGas('deleteFinance', { id: linkedFinanceId });
+    showToast('Data perawatan dihapus & saldo deposit dikembalikan', 'info');
   };
 
   // --- Handlers: Drivers ---
@@ -3896,6 +4499,7 @@ export function App() {
                     fuelLogs={fuelLogs}
                     vehicles={vehicles}
                     drivers={drivers}
+                    companyDeposits={companyDeposits}
                     userRole={userRole}
                     onOpenRoleMatrix={() => setIsRoleMatrixModalOpen(true)}
                     onAddFuelLog={handleAddFuelLog}
@@ -4151,6 +4755,7 @@ export function App() {
                     vehicles={vehicles}
                     drivers={drivers}
                     accounts={accounts}
+                    companyDeposits={companyDeposits}
                     userRole={userRole}
                     onAddTripSheet={handleAddTripSheet}
                     onUpdateTripSheet={handleUpdateTripSheet}
@@ -4169,6 +4774,7 @@ export function App() {
                     drivers={drivers}
                     serviceTypes={serviceTypes}
                     sparepartInventory={sparepartInventory}
+                    companyDeposits={companyDeposits}
                     userRole={userRole}
                     onOpenRoleMatrix={() => setIsRoleMatrixModalOpen(true)}
                     onNavigateToInventory={() => setCurrentTab('sparepart_inventory')}

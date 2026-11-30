@@ -11,10 +11,11 @@ import {
   Eye,
   FileText,
   Receipt,
-  Package
+  Package,
+  Building2
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { MaintenanceRecord, Vehicle, ServiceType, SparepartItem, UserRole, ServiceTypeReference, Driver, SparepartInventoryItem } from '../../types';
+import { MaintenanceRecord, Vehicle, ServiceType, SparepartItem, UserRole, ServiceTypeReference, Driver, SparepartInventoryItem, CompanyDeposit } from '../../types';
 import {
   formatRupiah,
   formatNumber,
@@ -39,6 +40,7 @@ interface MaintenanceManagerProps {
   drivers?: Driver[];
   serviceTypes?: ServiceTypeReference[];
   sparepartInventory?: SparepartInventoryItem[];
+  companyDeposits?: CompanyDeposit[];
   userRole?: UserRole;
   onOpenRoleMatrix?: () => void;
   onNavigateToInventory?: () => void;
@@ -53,6 +55,7 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
   drivers = [],
   serviceTypes = [],
   sparepartInventory = [],
+  companyDeposits = [],
   userRole = 'owner',
   onOpenRoleMatrix,
   onNavigateToInventory,
@@ -64,6 +67,7 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
   const safeVehicles = Array.isArray(vehicles) ? vehicles : [];
   const safeDrivers = Array.isArray(drivers) ? drivers : [];
   const safeInventory = Array.isArray(sparepartInventory) ? sparepartInventory : [];
+  const safeDeposits = Array.isArray(companyDeposits) ? companyDeposits : [];
   const perms = getRolePermissions(userRole);
   const [moduleView, setModuleView] = useState<'data' | 'analytics'>('data');
   const [searchQuery, setSearchQuery] = useState('');
@@ -73,6 +77,11 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
   const [endDate, setEndDate] = useState('');
 
   const getMaintCompany = (m: MaintenanceRecord) => {
+    if (m.companyName) return m.companyName;
+    if (m.companyId) {
+      const dep = safeDeposits.find(d => d.id === m.companyId);
+      if (dep) return dep.companyName;
+    }
     const v = safeVehicles.find(veh => veh.id === m.vehicleId || veh.nopol === m.nopol);
     return v?.ownerCompany || 'Perusahaan Umum / Lainnya';
   };
@@ -111,6 +120,13 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
 
   // Form state (Add)
   const [selectedVehicleId, setSelectedVehicleId] = useState(safeVehicles[0]?.id || '');
+  const [selectedCompanyId, setSelectedCompanyId] = useState<string>(() => {
+    const firstVehOwner = safeVehicles[0]?.ownerCompany;
+    const matchedDep = safeDeposits.find(
+      d => firstVehOwner && d.companyName.toLowerCase() === firstVehOwner.toLowerCase()
+    );
+    return matchedDep?.id || safeDeposits[0]?.id || '';
+  });
   const [driverName, setDriverName] = useState(safeVehicles[0]?.assignedDriver || safeDrivers[0]?.name || '');
   const [serviceDate, setServiceDate] = useState('2026-08-21');
   const [currentOdo, setCurrentOdo] = useState<number>(safeVehicles[0]?.currentOdometer || 0);
@@ -134,6 +150,7 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
   const [editFormData, setEditFormData] = useState({
     id: '',
     vehicleId: '',
+    companyId: '',
     driverName: '',
     serviceDate: '',
     serviceType: 'Ganti Oli Mesin & Filter Oli' as ServiceType,
@@ -157,6 +174,12 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
       setDriverName(v.assignedDriver || '');
       setCurrentOdo(v.currentOdometer);
       setNextServiceOdo(v.currentOdometer + 5000);
+      if (v.ownerCompany) {
+        const matchedDep = safeDeposits.find(
+          d => d.companyName.toLowerCase() === v.ownerCompany!.toLowerCase()
+        );
+        if (matchedDep) setSelectedCompanyId(matchedDep.id);
+      }
     }
   };
 
@@ -260,6 +283,10 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
     const v = safeVehicles.find(veh => veh.id === selectedVehicleId);
     const nopol = v ? v.nopol : 'B 0000 XX';
     const matchedDrv = safeDrivers.find(d => d.name.toLowerCase() === (driverName || '').toLowerCase());
+    const matchedDeposit =
+      safeDeposits.find(d => d.id === selectedCompanyId) ||
+      safeDeposits.find(d => v?.ownerCompany && d.companyName.toLowerCase() === v.ownerCompany.toLowerCase()) ||
+      safeDeposits[0];
 
     const newRecord: MaintenanceRecord = {
       id: 'MN-' + Date.now().toString().slice(-4),
@@ -281,6 +308,10 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
       spareparts,
       status,
       notes,
+      companyId: matchedDeposit?.id,
+      companyName: matchedDeposit?.companyName || v?.ownerCompany,
+      accountId: matchedDeposit?.id,
+      accountName: matchedDeposit ? `Deposit: ${matchedDeposit.companyName}` : undefined,
       receiptProofUrl: receiptProofUrl || undefined
     };
 
@@ -292,10 +323,16 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
 
   const handleOpenEdit = (m: MaintenanceRecord) => {
     const v = safeVehicles.find(veh => veh.id === m.vehicleId || veh.nopol === m.nopol);
+    const matchedDep =
+      safeDeposits.find(d => d.id === m.companyId || d.id === m.accountId) ||
+      safeDeposits.find(d => m.companyName && d.companyName.toLowerCase() === m.companyName.toLowerCase()) ||
+      safeDeposits.find(d => v?.ownerCompany && d.companyName.toLowerCase() === v.ownerCompany.toLowerCase()) ||
+      safeDeposits[0];
     setSelectedRecord(m);
     setEditFormData({
       id: m.id,
       vehicleId: m.vehicleId,
+      companyId: matchedDep?.id || m.companyId || '',
       driverName: m.driverName || v?.assignedDriver || '',
       serviceDate: m.serviceDate,
       serviceType: m.serviceType,
@@ -321,6 +358,7 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
     const v = vehicles.find(veh => veh.id === editFormData.vehicleId);
     const nopol = v ? v.nopol : selectedRecord.nopol;
     const matchedDrv = safeDrivers.find(d => d.name.toLowerCase() === (editFormData.driverName || '').toLowerCase());
+    const matchedDeposit = safeDeposits.find(d => d.id === editFormData.companyId);
 
     const updated: MaintenanceRecord = {
       ...selectedRecord,
@@ -343,6 +381,10 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
       spareparts: editFormData.spareparts,
       status: editFormData.status,
       notes: editFormData.notes,
+      companyId: matchedDeposit?.id || editFormData.companyId || selectedRecord.companyId,
+      companyName: matchedDeposit?.companyName || selectedRecord.companyName || v?.ownerCompany,
+      accountId: matchedDeposit?.id || selectedRecord.accountId,
+      accountName: matchedDeposit ? `Deposit: ${matchedDeposit.companyName}` : selectedRecord.accountName,
       receiptProofUrl: editFormData.receiptProofUrl || undefined
     };
 
@@ -565,8 +607,11 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
                     <p className="font-bold text-slate-800">{formatNumber(m.odometerAtService)} KM</p>
                     <p className="text-[10px] text-blue-600 font-medium">Next: {formatNumber(m.nextServiceOdometer)} KM</p>
                   </td>
-                  <td className="py-3.5 px-5 text-right font-mono font-bold text-slate-800">
-                    {formatRupiah(m.totalCost)}
+                  <td className="py-3.5 px-5 text-right">
+                    <p className="font-mono font-bold text-slate-800">{formatRupiah(m.totalCost)}</p>
+                    <p className="text-[10px] text-indigo-600 font-semibold mt-0.5 truncate max-w-[160px] ml-auto" title={getMaintCompany(m)}>
+                      Deposit: {getMaintCompany(m)}
+                    </p>
                   </td>
                   <td className="py-3.5 px-5 text-center">
                     <div className="flex items-center justify-center gap-1">
@@ -1004,6 +1049,33 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
                 </div>
               </div>
 
+              <div className="p-3.5 bg-indigo-50/70 border border-indigo-200 rounded-xl space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-indigo-950 font-bold flex items-center gap-1.5">
+                    <Building2 className="w-4 h-4 text-indigo-600" />
+                    <span>Sumber Dana Deposit Perusahaan Rekanan *</span>
+                  </label>
+                  <span className="text-[10px] font-bold bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full">
+                    Potong Deposit &amp; Sinkron Buku Kas Operasional
+                  </span>
+                </div>
+                <select
+                  required
+                  value={selectedCompanyId}
+                  onChange={(e) => setSelectedCompanyId(e.target.value)}
+                  className="w-full bg-white border border-indigo-300 rounded-lg px-3 py-2 text-slate-800 font-semibold focus:outline-hidden focus:border-indigo-600"
+                >
+                  {safeDeposits.map((dep) => (
+                    <option key={dep.id} value={dep.id}>
+                      {dep.companyName} ({dep.companyCode}) — Sisa Deposit: {formatRupiah(dep.currentBalance)}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[10px] text-indigo-700">
+                  Saat disimpan, saldo <strong>Dana Deposit Perusahaan Rekanan</strong> akan terpotong otomatis sebesar <strong>{formatRupiah(grandTotalCost)}</strong> dan riwayat servis bengkel langsung tercatat pada <strong>Buku Kas Operasional</strong>.
+                </p>
+              </div>
+
               <ReceiptUploadField
                 label="Upload Nota / Faktur Bengkel & Sparepart"
                 value={receiptProofUrl}
@@ -1201,6 +1273,30 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
                     {formatRupiah(editGrandTotal)}
                   </div>
                 </div>
+              </div>
+
+              <div className="p-3.5 bg-indigo-50/70 border border-indigo-200 rounded-xl space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-indigo-950 font-bold flex items-center gap-1.5">
+                    <Building2 className="w-4 h-4 text-indigo-600" />
+                    <span>Sumber Dana Deposit Perusahaan Rekanan *</span>
+                  </label>
+                  <span className="text-[10px] font-bold bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full">
+                    Sinkron Deposit &amp; Buku Kas
+                  </span>
+                </div>
+                <select
+                  required
+                  value={editFormData.companyId}
+                  onChange={(e) => setEditFormData({ ...editFormData, companyId: e.target.value })}
+                  className="w-full bg-white border border-indigo-300 rounded-lg px-3 py-2 text-slate-800 font-semibold focus:outline-hidden focus:border-indigo-600"
+                >
+                  {safeDeposits.map((dep) => (
+                    <option key={dep.id} value={dep.id}>
+                      {dep.companyName} ({dep.companyCode}) — Sisa Deposit: {formatRupiah(dep.currentBalance)}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <ReceiptUploadField

@@ -34,6 +34,7 @@ import {
   Vehicle,
   Driver,
   FinancialAccount,
+  CompanyDeposit,
   UserRole
 } from '../../types';
 import { formatRupiah, formatDateIndo, formatNumber } from '../../utils/formatters';
@@ -51,6 +52,7 @@ interface TripSheetManagerProps {
   vehicles: Vehicle[];
   drivers: Driver[];
   accounts: FinancialAccount[];
+  companyDeposits?: CompanyDeposit[];
   userRole?: UserRole;
   onAddTripSheet: (trip: TripSheet) => void;
   onUpdateTripSheet: (trip: TripSheet) => void;
@@ -64,6 +66,7 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
   vehicles = [],
   drivers = [],
   accounts = [],
+  companyDeposits = [],
   userRole = 'owner',
   onAddTripSheet,
   onUpdateTripSheet,
@@ -75,6 +78,7 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
   const safeVehicles = Array.isArray(vehicles) ? vehicles : [];
   const safeDrivers = Array.isArray(drivers) ? drivers : [];
   const safeAccounts = Array.isArray(accounts) ? accounts : [];
+  const safeDeposits = Array.isArray(companyDeposits) ? companyDeposits : [];
 
   const [moduleView, setModuleView] = useState<'data' | 'analytics'>('data');
   const [searchQuery, setSearchQuery] = useState('');
@@ -84,6 +88,7 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
   const [companyFilter, setCompanyFilter] = useState<string>('all');
 
   const getTripCompany = (t: TripSheet) => {
+    if (t.companyName) return t.companyName;
     if (t.ownerCompany) return t.ownerCompany;
     const v = safeVehicles.find(veh => veh.id === t.vehicleId || veh.nopol === t.nopol);
     return v?.ownerCompany || t.clientCompany || 'PT Transindo Logistik';
@@ -141,7 +146,9 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
     actualTripExpense: 0,
     pocketRemainingBalance: 550000,
     pocketSettlementStatus: 'disbursed',
-    pocketAccountId: safeAccounts[0]?.id || '',
+    companyId: safeDeposits[0]?.id || '',
+    companyName: safeDeposits[0]?.companyName || '',
+    pocketAccountId: safeDeposits[0]?.id || safeAccounts[0]?.id || '',
     notes: 'Surat jalan resmi keberangkatan armada.'
   });
 
@@ -197,6 +204,9 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
     setEditingTrip(null);
     const v = safeVehicles[0];
     const d = safeDrivers[0];
+    const matchedDep =
+      safeDeposits.find(dep => v?.ownerCompany && dep.companyName.toLowerCase() === v.ownerCompany.toLowerCase()) ||
+      safeDeposits[0];
     const tripNum = 'TS-' + new Date().toISOString().slice(0, 7).replace('-', '') + '-' + Date.now().toString().slice(-3);
 
     const initialData: Partial<TripSheet> = {
@@ -211,7 +221,7 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
       driverPhone: d?.phone || v?.driverPhone || '',
       helperName: d?.helperName || '',
       dispatcherName: 'Budi Santoso, S.T.',
-      clientCompany: 'PT Sumber Makmur Mineral',
+      clientCompany: matchedDep?.companyName || v?.ownerCompany || 'PT Sumber Makmur Mineral',
       recipientCompany: 'Pusat Distribusi Site',
       originLocation: 'Pool Utama Cikarang',
       destinationLocation: 'Kawasan Industri Jababeka',
@@ -231,7 +241,9 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
       actualTripExpense: 0,
       pocketRemainingBalance: 530000,
       pocketSettlementStatus: 'disbursed',
-      pocketAccountId: safeAccounts[0]?.id || '',
+      companyId: matchedDep?.id || '',
+      companyName: matchedDep?.companyName || '',
+      pocketAccountId: matchedDep?.id || safeAccounts[0]?.id || '',
       notes: 'Harap periksa kelengkapan terpal dan APAR sebelum berangkat.'
     };
 
@@ -242,7 +254,20 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
 
   const handleOpenEdit = (trip: TripSheet) => {
     setEditingTrip(trip);
-    setFormData({ ...trip });
+    const v = safeVehicles.find(item => item.id === trip.vehicleId || item.nopol === trip.nopol);
+    const matchedDep =
+      safeDeposits.find(dep => dep.id === trip.companyId || dep.id === trip.pocketAccountId) ||
+      safeDeposits.find(dep => trip.companyName && dep.companyName.toLowerCase() === trip.companyName.toLowerCase()) ||
+      safeDeposits.find(dep => v?.ownerCompany && dep.companyName.toLowerCase() === v.ownerCompany.toLowerCase()) ||
+      safeDeposits.find(dep => trip.clientCompany && dep.companyName.toLowerCase() === trip.clientCompany.toLowerCase()) ||
+      safeDeposits[0];
+
+    setFormData({
+      ...trip,
+      companyId: matchedDep?.id || trip.companyId || '',
+      companyName: matchedDep?.companyName || trip.companyName || '',
+      pocketAccountId: matchedDep?.id || trip.pocketAccountId || ''
+    });
     setFormError(null);
     setIsModalOpen(true);
   };
@@ -251,6 +276,9 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
     const v = safeVehicles.find((item) => item.id === vId);
     if (!v) return;
     const matchedDrv = safeDrivers.find((d) => d.name.toLowerCase() === (v.assignedDriver || '').toLowerCase());
+    const matchedDep = safeDeposits.find(
+      (dep) => v.ownerCompany && dep.companyName.toLowerCase() === v.ownerCompany.toLowerCase()
+    );
 
     setFormData((prev) => ({
       ...prev,
@@ -261,7 +289,10 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
       driverPhone: matchedDrv?.phone || v.driverPhone || prev.driverPhone,
       helperName: matchedDrv?.helperName || prev.helperName,
       startOdometer: v.currentOdometer || prev.startOdometer,
-      cargoTonnageTon: v.capacityTon || prev.cargoTonnageTon
+      cargoTonnageTon: v.capacityTon || prev.cargoTonnageTon,
+      companyId: matchedDep?.id || prev.companyId,
+      companyName: matchedDep?.companyName || prev.companyName,
+      pocketAccountId: matchedDep?.id || prev.pocketAccountId
     }));
   };
 
@@ -276,8 +307,16 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
     const nopol = v ? v.nopol : 'KAS OPERASIONAL POOL';
     const vehicleModel = v ? `${v.brand} ${v.model}` : 'Truk Operasional';
     const ownerCompany = v ? v.ownerCompany : 'PT Transindo Logistik';
+    const matchedDeposit =
+      safeDeposits.find((d) => d.id === formData.companyId || d.id === formData.pocketAccountId) ||
+      safeDeposits.find((d) => v?.ownerCompany && d.companyName.toLowerCase() === v.ownerCompany.toLowerCase()) ||
+      safeDeposits[0];
     const acc = safeAccounts.find((a) => a.id === formData.pocketAccountId);
-    const pocketAccountName = acc ? acc.accountName : 'Kasir Tunai Pool (Petty Cash)';
+    const pocketAccountName = matchedDeposit
+      ? `Deposit: ${matchedDeposit.companyName}`
+      : acc
+      ? acc.accountName
+      : 'Dana Deposit Perusahaan Rekanan';
 
     const totalPocket = calcFormPocket(formData);
     const startKm = Number(formData.startOdometer) || 0;
@@ -290,11 +329,14 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
         ...formData,
         nopol,
         vehicleModel,
-        ownerCompany,
+        ownerCompany: matchedDeposit?.companyName || ownerCompany,
+        companyId: matchedDeposit?.id || formData.companyId,
+        companyName: matchedDeposit?.companyName || formData.companyName || ownerCompany,
         startOdometer: startKm,
         endOdometer: endKm,
         totalDistanceKm: distance,
         totalPocketDisbursed: totalPocket,
+        pocketAccountId: matchedDeposit?.id || formData.pocketAccountId,
         pocketAccountName
       } as TripSheet);
     } else {
@@ -308,14 +350,16 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
         vehicleId: formData.vehicleId || safeVehicles[0]?.id || '',
         nopol,
         vehicleModel,
-        ownerCompany,
+        ownerCompany: matchedDeposit?.companyName || ownerCompany,
+        companyId: matchedDeposit?.id || formData.companyId,
+        companyName: matchedDeposit?.companyName || formData.companyName || ownerCompany,
         driverId: formData.driverId,
         driverName: formData.driverName || 'Supir Armada',
         driverNip: formData.driverNip,
         driverPhone: formData.driverPhone || '',
         helperName: formData.helperName || '',
         dispatcherName: formData.dispatcherName || 'Budi Santoso, S.T.',
-        clientCompany: formData.clientCompany || 'Perusahaan Klien',
+        clientCompany: formData.clientCompany || matchedDeposit?.companyName || 'Perusahaan Klien',
         recipientCompany: formData.recipientCompany || 'Penerima Kargo',
         originLocation: formData.originLocation || 'Lokasi Muat',
         destinationLocation: formData.destinationLocation || 'Lokasi Bongkar',
@@ -335,7 +379,7 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
         actualTripExpense: Number(formData.actualTripExpense) || 0,
         pocketRemainingBalance: totalPocket - (Number(formData.actualTripExpense) || 0),
         pocketSettlementStatus: formData.pocketSettlementStatus || 'disbursed',
-        pocketAccountId: formData.pocketAccountId || safeAccounts[0]?.id || '',
+        pocketAccountId: matchedDeposit?.id || formData.pocketAccountId || safeDeposits[0]?.id || '',
         pocketAccountName,
         notes: formData.notes || '',
         tripProofUrl: formData.tripProofUrl || SAMPLE_RECEIPT_IMAGE,
@@ -1155,7 +1199,7 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
                     </span>
                   </div>
                   <span className="text-[10px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full font-semibold">
-                    Otomatis Masuk ke Kas
+                    Potong Deposit &amp; Masuk Buku Kas Operasional
                   </span>
                 </div>
 
@@ -1238,20 +1282,34 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                   <div>
-                    <label className="block text-[10px] font-semibold text-emerald-900 mb-0.5">
-                      Sumber Rekening Kas Pencairan
+                    <label className="block text-[10px] font-bold text-emerald-950 mb-0.5 flex items-center gap-1">
+                      <Building2 className="w-3.5 h-3.5 text-emerald-700" />
+                      <span>Sumber Rekening Kas Pencairan (Dana Deposit Perusahaan Rekanan) *</span>
                     </label>
                     <select
-                      value={formData.pocketAccountId}
-                      onChange={(e) => setFormData({ ...formData, pocketAccountId: e.target.value })}
-                      className="w-full px-2.5 py-1.5 text-xs border border-emerald-200 rounded-lg bg-white"
+                      value={formData.companyId || formData.pocketAccountId}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const dep = safeDeposits.find(d => d.id === val);
+                        setFormData({
+                          ...formData,
+                          companyId: dep?.id || val,
+                          companyName: dep?.companyName || formData.companyName,
+                          pocketAccountId: val,
+                          pocketAccountName: dep ? `Deposit: ${dep.companyName}` : formData.pocketAccountName
+                        });
+                      }}
+                      className="w-full px-2.5 py-1.5 text-xs font-semibold border border-emerald-300 rounded-lg bg-white text-slate-800"
                     >
-                      {safeAccounts.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.accountName} ({formatRupiah(a.currentBalance)})
+                      {safeDeposits.map((dep) => (
+                        <option key={dep.id} value={dep.id}>
+                          {dep.companyName} ({dep.companyCode}) — Sisa Deposit: {formatRupiah(dep.currentBalance)}
                         </option>
                       ))}
                     </select>
+                    <p className="text-[10px] text-emerald-800 mt-1">
+                      Otomatis memotong <strong>Dana Deposit Perusahaan Rekanan</strong> &amp; tercatat di <strong>Buku Kas Operasional</strong>.
+                    </p>
                   </div>
 
                   <div>

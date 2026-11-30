@@ -9,9 +9,11 @@ import {
   Lock,
   Eye,
   FileText,
-  Receipt
+  Receipt,
+  Building2,
+  Wallet
 } from 'lucide-react';
-import { FuelLog, Vehicle, FuelType, UserRole, Driver } from '../../types';
+import { FuelLog, Vehicle, FuelType, UserRole, Driver, CompanyDeposit } from '../../types';
 import {
   formatRupiah,
   formatNumber,
@@ -33,6 +35,7 @@ interface FuelLogManagerProps {
   fuelLogs: FuelLog[];
   vehicles: Vehicle[];
   drivers?: Driver[];
+  companyDeposits?: CompanyDeposit[];
   userRole?: UserRole;
   onOpenRoleMatrix?: () => void;
   onAddFuelLog: (log: FuelLog) => void;
@@ -44,6 +47,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
   fuelLogs = [],
   vehicles = [],
   drivers = [],
+  companyDeposits = [],
   userRole = 'owner',
   onOpenRoleMatrix,
   onAddFuelLog,
@@ -53,6 +57,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
   const safeFuelLogs = Array.isArray(fuelLogs) ? fuelLogs : [];
   const safeVehicles = Array.isArray(vehicles) ? vehicles : [];
   const safeDrivers = Array.isArray(drivers) ? drivers : [];
+  const safeDeposits = Array.isArray(companyDeposits) ? companyDeposits : [];
   const perms = getRolePermissions(userRole);
   const [moduleView, setModuleView] = useState<'data' | 'analytics'>('data');
   const [searchQuery, setSearchQuery] = useState('');
@@ -62,6 +67,11 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
   const [endDate, setEndDate] = useState('');
 
   const getFuelCompany = (log: FuelLog) => {
+    if (log.companyName) return log.companyName;
+    if (log.companyId) {
+      const dep = safeDeposits.find(d => d.id === log.companyId);
+      if (dep) return dep.companyName;
+    }
     const v = safeVehicles.find(veh => veh.id === log.vehicleId || veh.nopol === log.nopol);
     return v?.ownerCompany || 'Perusahaan Umum / Lainnya';
   };
@@ -99,6 +109,13 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
 
   // Form State (Add)
   const [selectedVehicleId, setSelectedVehicleId] = useState(safeVehicles[0]?.id || '');
+  const [selectedCompanyId, setSelectedCompanyId] = useState<string>(() => {
+    const firstVehOwner = safeVehicles[0]?.ownerCompany;
+    const matchedDep = safeDeposits.find(
+      d => firstVehOwner && d.companyName.toLowerCase() === firstVehOwner.toLowerCase()
+    );
+    return matchedDep?.id || safeDeposits[0]?.id || '';
+  });
   const [logDate, setLogDate] = useState('2026-08-21');
   const [driverName, setDriverName] = useState(safeVehicles[0]?.assignedDriver || '');
   const [fuelType, setFuelType] = useState<FuelType>(safeVehicles[0]?.fuelType || 'Bio Solar');
@@ -116,6 +133,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
   const [editFormData, setEditFormData] = useState({
     id: '',
     vehicleId: '',
+    companyId: '',
     driverName: '',
     date: '',
     fuelType: 'Bio Solar' as FuelType,
@@ -138,6 +156,12 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
       setDriverName(v.assignedDriver);
       setFuelType(v.fuelType);
       setCurrentOdo(v.currentOdometer);
+      if (v.ownerCompany) {
+        const matchedDep = safeDeposits.find(
+          d => d.companyName.toLowerCase() === v.ownerCompany!.toLowerCase()
+        );
+        if (matchedDep) setSelectedCompanyId(matchedDep.id);
+      }
       // Find latest log for this vehicle
       const latestLog = fuelLogs.find(f => f.vehicleId === v.id || f.nopol === v.nopol);
       if (latestLog) {
@@ -208,6 +232,9 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
     const v = vehicles.find(veh => veh.id === selectedVehicleId);
     const nopol = v ? v.nopol : 'B 0000 XX';
     const matchedDrv = safeDrivers.find(d => d.name.toLowerCase() === driverName.toLowerCase());
+    const matchedDeposit = safeDeposits.find(d => d.id === selectedCompanyId) ||
+      safeDeposits.find(d => v?.ownerCompany && d.companyName.toLowerCase() === v.ownerCompany.toLowerCase()) ||
+      safeDeposits[0];
 
     const newLog: FuelLog = {
       id: 'FL-' + Date.now().toString().slice(-4),
@@ -229,6 +256,11 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
       isFullTank,
       receiptNumber,
       receiptProofUrl: receiptProofUrl || undefined,
+      companyId: matchedDeposit?.id,
+      companyName: matchedDeposit?.companyName || v?.ownerCompany,
+      accountId: matchedDeposit?.id,
+      accountName: matchedDeposit ? `Deposit: ${matchedDeposit.companyName}` : undefined,
+      paymentMethod: 'Dana Deposit Perusahaan',
       notes
     };
 
@@ -239,9 +271,17 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
 
   const handleOpenEdit = (log: FuelLog) => {
     setSelectedLog(log);
+    const v = safeVehicles.find(veh => veh.id === log.vehicleId || veh.nopol === log.nopol);
+    const matchedDep =
+      safeDeposits.find(d => d.id === log.companyId || d.id === log.accountId) ||
+      safeDeposits.find(d => log.companyName && d.companyName.toLowerCase() === log.companyName.toLowerCase()) ||
+      safeDeposits.find(d => v?.ownerCompany && d.companyName.toLowerCase() === v.ownerCompany.toLowerCase()) ||
+      safeDeposits[0];
+
     setEditFormData({
       id: log.id,
       vehicleId: log.vehicleId,
+      companyId: matchedDep?.id || log.companyId || '',
       driverName: log.driverName,
       date: log.date,
       fuelType: log.fuelType,
@@ -264,6 +304,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
 
     const v = vehicles.find(veh => veh.id === editFormData.vehicleId);
     const nopol = v ? v.nopol : selectedLog.nopol;
+    const matchedDeposit = safeDeposits.find(d => d.id === editFormData.companyId);
 
     const updated: FuelLog = {
       ...selectedLog,
@@ -283,6 +324,11 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
       isFullTank: editFormData.isFullTank,
       receiptNumber: editFormData.receiptNumber,
       receiptProofUrl: editFormData.receiptProofUrl || undefined,
+      companyId: matchedDeposit?.id || editFormData.companyId || selectedLog.companyId,
+      companyName: matchedDeposit?.companyName || selectedLog.companyName || v?.ownerCompany,
+      accountId: matchedDeposit?.id || selectedLog.accountId,
+      accountName: matchedDeposit ? `Deposit: ${matchedDeposit.companyName}` : selectedLog.accountName,
+      paymentMethod: 'Dana Deposit Perusahaan',
       notes: editFormData.notes
     };
 
@@ -527,8 +573,11 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                         </span>
                       )}
                     </td>
-                    <td className="py-3.5 px-5 text-right font-mono font-bold text-slate-800">
-                      {formatRupiah(log.totalCost)}
+                    <td className="py-3.5 px-5 text-right">
+                      <p className="font-mono font-bold text-slate-800">{formatRupiah(log.totalCost)}</p>
+                      <p className="text-[10px] text-indigo-600 font-semibold mt-0.5 truncate max-w-[160px] ml-auto" title={getFuelCompany(log)}>
+                        Deposit: {getFuelCompany(log)}
+                      </p>
                     </td>
                     <td className="py-3.5 px-5 text-right">
                       <div className="flex items-center justify-end gap-1.5">
@@ -724,6 +773,33 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-hidden focus:border-blue-500"
                   />
                 </div>
+
+                <div className="md:col-span-2 p-3.5 bg-indigo-50/70 border border-indigo-200 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-indigo-950 font-bold flex items-center gap-1.5">
+                      <Building2 className="w-4 h-4 text-indigo-600" />
+                      <span>Sumber Dana Deposit Perusahaan Rekanan *</span>
+                    </label>
+                    <span className="text-[10px] font-bold bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full">
+                      Potong Deposit &amp; Sinkron Buku Kas Operasional
+                    </span>
+                  </div>
+                  <select
+                    required
+                    value={selectedCompanyId}
+                    onChange={(e) => setSelectedCompanyId(e.target.value)}
+                    className="w-full bg-white border border-indigo-300 rounded-lg px-3 py-2 text-slate-800 font-semibold focus:outline-hidden focus:border-indigo-600"
+                  >
+                    {safeDeposits.map((dep) => (
+                      <option key={dep.id} value={dep.id}>
+                        {dep.companyName} ({dep.companyCode}) — Sisa Deposit: {formatRupiah(dep.currentBalance)}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[10px] text-indigo-700">
+                    Saat disimpan, saldo <strong>Dana Deposit Perusahaan Rekanan</strong> akan terpotong otomatis sebesar <strong>{formatRupiah(totalCost)}</strong> dan riwayat pengisian BBM langsung tercatat pada <strong>Buku Kas Operasional</strong>.
+                  </p>
+                </div>
               </div>
 
               {/* Automatic Calculation Preview */}
@@ -917,6 +993,30 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                     onChange={(e) => setEditFormData({ ...editFormData, receiptNumber: e.target.value })}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-hidden focus:border-blue-500"
                   />
+                </div>
+
+                <div className="md:col-span-2 p-3.5 bg-indigo-50/70 border border-indigo-200 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-indigo-950 font-bold flex items-center gap-1.5">
+                      <Building2 className="w-4 h-4 text-indigo-600" />
+                      <span>Sumber Dana Deposit Perusahaan Rekanan *</span>
+                    </label>
+                    <span className="text-[10px] font-bold bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full">
+                      Sinkron Deposit &amp; Buku Kas
+                    </span>
+                  </div>
+                  <select
+                    required
+                    value={editFormData.companyId}
+                    onChange={(e) => setEditFormData({ ...editFormData, companyId: e.target.value })}
+                    className="w-full bg-white border border-indigo-300 rounded-lg px-3 py-2 text-slate-800 font-semibold focus:outline-hidden focus:border-indigo-600"
+                  >
+                    {safeDeposits.map((dep) => (
+                      <option key={dep.id} value={dep.id}>
+                        {dep.companyName} ({dep.companyCode}) — Sisa Deposit: {formatRupiah(dep.currentBalance)}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 

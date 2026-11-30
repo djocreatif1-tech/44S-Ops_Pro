@@ -88,6 +88,8 @@ export interface FuelLog {
   notes?: string;
   accountId?: string;
   accountName?: string;
+  companyId?: string;
+  companyName?: string;
   paymentMethod?: string;
   receiptProofUrl?: string;
 }
@@ -475,6 +477,8 @@ export interface TripSheet {
   pocketSettlementStatus: 'pending' | 'disbursed' | 'settled';
   pocketAccountId?: string;
   pocketAccountName?: string;
+  companyId?: string;
+  companyName?: string;
   notes?: string;
   tripProofUrl?: string;
   createdAt?: string;
@@ -549,12 +553,15 @@ export interface MaintenanceRecord {
   mechanicName?: string;
   workOrderNumber: string;
   laborCost: number;
+  sparepartsCost?: number;
   spareparts: SparepartItem[];
   totalCost: number;
   status: 'completed' | 'in_progress' | 'scheduled';
   notes?: string;
   accountId?: string;
   accountName?: string;
+  companyId?: string;
+  companyName?: string;
   receiptProofUrl?: string;
 }
 
