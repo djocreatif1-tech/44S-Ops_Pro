@@ -466,13 +466,19 @@ export function stripDummyRecords<T>(items: T[], prefix = 'REC'): T[] {
   const isVehiclePrefix = prefix === 'VH' || prefix === 'VEHI';
 
   items.forEach((rawItem: any, idx: number) => {
-    if (rawItem && typeof rawItem.id === 'string' && rawItem.id.startsWith('__SYS_MASTER_SYNC_')) {
-      return;
+    if (rawItem && typeof rawItem.id === 'string') {
+      const rawId = rawItem.id.trim();
+      if (rawId.startsWith('__SYS_MASTER_SYNC_') || DUMMY_RECORD_IDS.includes(rawId)) {
+        return;
+      }
     }
     const norm = normalizeSingleRecord(rawItem, idx, prefix);
     if (!norm) return;
-    if (typeof norm.id === 'string' && norm.id.startsWith('__SYS_MASTER_SYNC_')) {
-      return;
+    if (typeof norm.id === 'string') {
+      const normId = norm.id.trim();
+      if (normId.startsWith('__SYS_MASTER_SYNC_') || DUMMY_RECORD_IDS.includes(normId)) {
+        return;
+      }
     }
 
     // Eliminate corrupted ghost vehicle rows that have neither plate number nor brand

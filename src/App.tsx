@@ -1242,6 +1242,188 @@ export function App() {
     showToast(`Catatan pajak ${target?.nopol || targetId} dihapus`, 'info');
   };
 
+  // --- Helper: Centralized Resolution of Rekening Perusahaan (FinancialAccount) & Deposit Perusahaan (CompanyDeposit) ---
+  const resolveCentralCompanyAccountAndDeposit = (params: {
+    accountId?: string;
+    accountName?: string;
+    companyId?: string;
+    companyName?: string;
+    ownerCompany?: string;
+    safeAccounts: FinancialAccount[];
+    safeDeposits: CompanyDeposit[];
+  }): {
+    matchedAccount?: FinancialAccount;
+    matchedDeposit?: CompanyDeposit;
+    resolvedAccountId?: string;
+    resolvedAccountName: string;
+    resolvedCompanyId?: string;
+    resolvedCompanyName?: string;
+  } => {
+    const {
+      accountId,
+      accountName,
+      companyId,
+      companyName,
+      ownerCompany,
+      safeAccounts,
+      safeDeposits
+    } = params;
+
+    const cleanAccId = String(accountId || '').replace(/^deposit_/, '').trim();
+    const cleanCompId = String(companyId || '').replace(/^deposit_/, '').trim();
+    const cleanCompName = String(companyName || ownerCompany || '').trim();
+
+    // 1. Resolve Company Deposit
+    let matchedDeposit =
+      safeDeposits.find(
+        d =>
+          (cleanCompId && d.id === cleanCompId) ||
+          (cleanAccId && d.id === cleanAccId)
+      ) ||
+      safeDeposits.find(
+        d =>
+          cleanCompName &&
+          d.companyName.toLowerCase() === cleanCompName.toLowerCase()
+      );
+
+    // 2. Resolve Rekening Perusahaan (FinancialAccount)
+    let matchedAccount = safeAccounts.find(a => cleanAccId && a.id === cleanAccId);
+
+    // If account was found first and deposit not yet resolved, check if the account belongs to a deposit company
+    if (matchedAccount && !matchedDeposit) {
+      matchedDeposit =
+        safeDeposits.find(
+          d =>
+            (matchedAccount?.companyId && d.id === matchedAccount.companyId) ||
+            (matchedAccount?.companyName &&
+              d.companyName.toLowerCase() === matchedAccount.companyName.toLowerCase())
+        );
+    }
+
+    // If deposit was found or companyName specified, resolve its linked Rekening Perusahaan
+    if (!matchedAccount && (matchedDeposit || cleanCompName)) {
+      const targetCompId = matchedDeposit?.id || cleanCompId;
+      const targetCompName = (matchedDeposit?.companyName || cleanCompName).toLowerCase();
+      matchedAccount =
+        safeAccounts.find(
+          a =>
+            (targetCompId && a.companyId === targetCompId) ||
+            (targetCompName && (a.companyName || '').toLowerCase() === targetCompName)
+        ) ||
+        safeAccounts.find(
+          a =>
+            accountName &&
+            a.accountName.toLowerCase() === accountName.toLowerCase()
+        );
+    }
+
+    // Fallback to primary active Rekening Perusahaan so all cash flow is strictly centralized on a company account
+    if (!matchedAccount && safeAccounts.length > 0) {
+      matchedAccount =
+        safeAccounts.find(a => a.isActive !== false) || safeAccounts[0];
+    }
+
+    const resolvedCompanyId = matchedDeposit?.id || cleanCompId || matchedAccount?.companyId || undefined;
+    const resolvedCompanyName =
+      matchedDeposit?.companyName ||
+      companyName ||
+      ownerCompany ||
+      matchedAccount?.companyName ||
+      undefined;
+
+    const resolvedAccountId = matchedAccount?.id || cleanAccId || matchedDeposit?.id || undefined;
+    const resolvedAccountName = matchedAccount
+      ? `${matchedAccount.accountName}${resolvedCompanyName && !matchedAccount.accountName.toLowerCase().includes(resolvedCompanyName.toLowerCase()) ? ` (${resolvedCompanyName})` : ''}`
+      : accountName ||
+        (matchedDeposit ? `Rekening Deposit ${matchedDeposit.companyName}` : 'Rekening Utama Perusahaan');
+
+    return {
+      matchedAccount,
+      matchedDeposit,
+      resolvedAccountId,
+      resolvedAccountName,
+      resolvedCompanyId,
+      resolvedCompanyName
+    };
+  };
+
+  const applyCentralCashFlowDelta = (params: {
+    safeAccounts: FinancialAccount[];
+    safeDeposits: CompanyDeposit[];
+    account?: FinancialAccount;
+    deposit?: CompanyDeposit;
+    amountDelta: number; // positive = cash in (income/topup/refund), negative = cash out (expense)
+    isUsageAdjustment?: boolean; // true for expense or expense refund; false for deposit top-up/income
+  }): {
+    updatedAccounts: FinancialAccount[];
+    updatedDeposits: CompanyDeposit[];
+    changedAccount?: FinancialAccount;
+    changedDeposit?: CompanyDeposit;
+  } => {
+    const {
+      safeAccounts,
+      safeDeposits,
+      account,
+      deposit,
+      amountDelta,
+      isUsageAdjustment = true
+    } = params;
+
+    let changedAccount: FinancialAccount | undefined;
+    let updatedAccounts = safeAccounts;
+    if (account && amountDelta !== 0) {
+      updatedAccounts = safeAccounts.map(a => {
+        if (a.id === account.id) {
+          const nextAcc: FinancialAccount = {
+            ...a,
+            currentBalance: (Number(a.currentBalance) || 0) + amountDelta
+          };
+          changedAccount = nextAcc;
+          return nextAcc;
+        }
+        return a;
+      });
+    }
+
+    let changedDeposit: CompanyDeposit | undefined;
+    let updatedDeposits = safeDeposits;
+    if (deposit && amountDelta !== 0) {
+      updatedDeposits = safeDeposits.map(d => {
+        if (d.id === deposit.id) {
+          const nextBal = (Number(d.currentBalance) || 0) + amountDelta;
+          const nextUsed = isUsageAdjustment
+            ? Math.max(0, (Number(d.totalUsed) || 0) - amountDelta)
+            : Number(d.totalUsed) || 0;
+          const nextTopUp = !isUsageAdjustment
+            ? Math.max(0, (Number(d.totalTopUp) || 0) + amountDelta)
+            : Number(d.totalTopUp) || 0;
+          const nextDep: CompanyDeposit = {
+            ...d,
+            currentBalance: nextBal,
+            totalUsed: nextUsed,
+            totalTopUp: nextTopUp,
+            status:
+              nextBal <= 0
+                ? 'depleted'
+                : nextBal <= (d.minimumBalanceWarning || 0)
+                ? 'warning'
+                : 'active'
+          };
+          changedDeposit = nextDep;
+          return nextDep;
+        }
+        return d;
+      });
+    }
+
+    return {
+      updatedAccounts,
+      updatedDeposits,
+      changedAccount,
+      changedDeposit
+    };
+  };
+
   const handlePayTax = (
     tax: TaxRecord,
     paymentDate: string,
@@ -1253,6 +1435,10 @@ export function App() {
     const taxId = tax.id;
     const paidAmount = amount || tax.amount || 0;
     const proof = receiptProofUrl || tax.receiptProofUrl;
+    const safeAccounts = asArray<FinancialAccount>(accounts);
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
+    const veh = vehicles.find(v => v.id === tax.vehicleId || v.nopol === tax.nopol);
+
     const updatedTaxes = taxes.map(t =>
       t.id === taxId
         ? {
@@ -1267,34 +1453,49 @@ export function App() {
     );
     setTaxes(updatedTaxes);
 
-    let updatedAccounts = accounts;
-    let selectedAccountName = 'Kas Utama Pool';
-    const targetAccountId = accountId || accounts[0]?.id;
-    if (targetAccountId) {
-      updatedAccounts = accounts.map(a => {
-        if (a.id === targetAccountId) {
-          selectedAccountName = a.accountName;
-          return { ...a, currentBalance: a.currentBalance - paidAmount };
-        }
-        return a;
-      });
-      setAccounts(updatedAccounts);
+    const resolved = resolveCentralCompanyAccountAndDeposit({
+      accountId,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts,
+      safeDeposits
+    });
+
+    const {
+      updatedAccounts,
+      updatedDeposits,
+      changedAccount,
+      changedDeposit
+    } = applyCentralCashFlowDelta({
+      safeAccounts,
+      safeDeposits,
+      account: resolved.matchedAccount,
+      deposit: resolved.matchedDeposit,
+      amountDelta: -paidAmount,
+      isUsageAdjustment: true
+    });
+
+    setAccounts(updatedAccounts);
+    if (changedDeposit) {
+      setCompanyDeposits(updatedDeposits);
+      saveStoredCompanyDeposits(updatedDeposits);
     }
 
     const newFinance: OperationalFinance = {
-      id: 'FIN-' + Date.now().toString().slice(-4),
+      id: 'FIN-TAX-' + Date.now().toString().slice(-5),
       date: paymentDate,
       vehicleId: tax.vehicleId || '',
       nopol: tax.nopol || '',
       driverName: 'Admin Pajak',
       category: tax.documentType.includes('KIR') ? 'Uji KIR Dishub' : 'Pajak STNK Tahunan',
       type: 'expense',
+      companyId: resolved.resolvedCompanyId,
+      companyName: resolved.resolvedCompanyName,
       amount: paidAmount,
-      description: `Pembayaran ${tax.documentType || 'Pajak'} ${tax.nopol}`,
-      paymentMethod: targetAccountId ? 'Transfer' : 'Cash',
+      description: `Pembayaran ${tax.documentType || 'Pajak'} ${tax.nopol}${resolved.resolvedCompanyName ? ` [${resolved.resolvedCompanyName}]` : ''}`,
+      paymentMethod: resolved.matchedAccount ? 'Transfer Rekening Perusahaan' : 'Cash',
       status: 'approved',
-      accountId: targetAccountId || undefined,
-      accountName: selectedAccountName,
+      accountId: resolved.resolvedAccountId,
+      accountName: resolved.resolvedAccountName,
       receiptProofUrl: proof
     };
     const updatedFinances = [newFinance, ...finances];
@@ -1304,33 +1505,37 @@ export function App() {
       'tax',
       'status_change',
       'Pelunasan Pajak / KIR',
-      `Pembayaran ${tax.documentType || 'Pajak'} unit ${tax.nopol} lunas sebesar ${formatRupiah(paidAmount)} melalui ${selectedAccountName}.`,
+      `Pembayaran ${tax.documentType || 'Pajak'} unit ${tax.nopol} lunas sebesar ${formatRupiah(paidAmount)} melalui ${resolved.resolvedAccountName}.`,
       taxId,
       tax.nopol,
-      { amount: paidAmount, account: selectedAccountName, paymentDate },
+      { amount: paidAmount, account: resolved.resolvedAccountName, company: resolved.resolvedCompanyName, paymentDate },
       'success'
     );
 
     const updatedTaxObj = updatedTaxes.find(t => t.id === taxId);
-    const updatedAccObj = targetAccountId ? updatedAccounts.find(a => a.id === targetAccountId) : undefined;
-    persistAll({ taxes: updatedTaxes, finances: updatedFinances, accounts: updatedAccounts });
+    persistAll({
+      taxes: updatedTaxes,
+      finances: updatedFinances,
+      accounts: updatedAccounts,
+      companyDeposits: updatedDeposits
+    });
     pushToGas('payTax', {
       taxId,
       paymentDate,
       amount: paidAmount,
       updatedTax: updatedTaxObj,
       newFinance,
-      updatedAccount: updatedAccObj
+      updatedAccount: changedAccount
     });
-    showToast(`Pajak ${tax.nopol} berhasil dibayarkan dan dicatat ke arus kas!`);
+    if (changedAccount) pushToGas('updateAccount', changedAccount);
+    if (changedDeposit) pushToGas('updateCompanyDeposit', changedDeposit);
+    showToast(`Pajak ${tax.nopol} berhasil dibayarkan dari ${resolved.resolvedAccountName} & tersinkron ke Spreadsheet!`);
   };
 
   // --- Handlers: Fuel ---
   const handleAddFuelLog = (f: FuelLog) => {
     const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
-    const updatedFuel = [f, ...fuelLogs];
-    setFuelLogs(updatedFuel);
 
     // Update vehicle odometer if higher
     const updatedVehicles = vehicles.map(v => {
@@ -1341,55 +1546,47 @@ export function App() {
     });
     setVehicles(updatedVehicles);
 
-    // Match Dana Deposit Perusahaan Rekanan
+    // Centrally resolve Rekening Perusahaan & Deposit Perusahaan
     const veh = vehicles.find(v => v.id === f.vehicleId || v.nopol === f.nopol);
-    const matchedDeposit =
-      safeDeposits.find(d => (f.companyId && d.id === f.companyId) || (f.accountId && d.id === f.accountId)) ||
-      safeDeposits.find(d => f.companyName && d.companyName.toLowerCase() === f.companyName.toLowerCase()) ||
-      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
+    const resolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: f.accountId,
+      accountName: f.accountName,
+      companyId: f.companyId,
+      companyName: f.companyName,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts,
+      safeDeposits
+    });
 
-    let updatedCompanyDeposits = safeDeposits;
-    let updatedDepObj: CompanyDeposit | undefined;
-    if (matchedDeposit && f.totalCost > 0) {
-      updatedCompanyDeposits = safeDeposits.map(dep => {
-        if (dep.id === matchedDeposit.id) {
-          const nextBal = (dep.currentBalance || 0) - f.totalCost;
-          const nextDep: CompanyDeposit = {
-            ...dep,
-            currentBalance: nextBal,
-            totalUsed: (dep.totalUsed || 0) + f.totalCost,
-            status:
-              nextBal <= 0
-                ? 'depleted'
-                : nextBal <= (dep.minimumBalanceWarning || 0)
-                ? 'warning'
-                : 'active'
-          };
-          updatedDepObj = nextDep;
-          return nextDep;
-        }
-        return dep;
-      });
-      setCompanyDeposits(updatedCompanyDeposits);
-      saveStoredCompanyDeposits(updatedCompanyDeposits);
-    }
+    const enrichedFuel: FuelLog = {
+      ...f,
+      companyId: resolved.resolvedCompanyId || f.companyId,
+      companyName: resolved.resolvedCompanyName || f.companyName,
+      accountId: resolved.resolvedAccountId || f.accountId,
+      accountName: resolved.resolvedAccountName
+    };
+    const updatedFuel = [enrichedFuel, ...fuelLogs];
+    setFuelLogs(updatedFuel);
 
-    let updatedAccounts = safeAccounts;
-    let selectedAccountName = matchedDeposit
-      ? `Deposit: ${matchedDeposit.companyName}`
-      : 'Kas Operasional Solar';
-    if (f.accountId && !matchedDeposit) {
-      updatedAccounts = safeAccounts.map(a => {
-        if (a.id === f.accountId) {
-          selectedAccountName = a.accountName;
-          return { ...a, currentBalance: a.currentBalance - f.totalCost };
-        }
-        return a;
-      });
-      setAccounts(updatedAccounts);
-    }
+    const {
+      updatedAccounts,
+      updatedDeposits: updatedCompanyDeposits,
+      changedAccount,
+      changedDeposit: updatedDepObj
+    } = applyCentralCashFlowDelta({
+      safeAccounts,
+      safeDeposits,
+      account: resolved.matchedAccount,
+      deposit: resolved.matchedDeposit,
+      amountDelta: -(f.totalCost || 0),
+      isUsageAdjustment: true
+    });
 
-    // Auto-create finance expense in Buku Kas Operasional
+    setAccounts(updatedAccounts);
+    setCompanyDeposits(updatedCompanyDeposits);
+    saveStoredCompanyDeposits(updatedCompanyDeposits);
+
+    // Auto-create finance expense in Buku Kas Operasional centralized on Rekening Perusahaan
     const newFinance: OperationalFinance = {
       id: `FIN-BBM-${f.id}`,
       date: f.date,
@@ -1400,16 +1597,16 @@ export function App() {
       driverName: f.driverName,
       category: 'Biaya BBM / Solar',
       type: 'expense',
-      companyId: matchedDeposit?.id || f.companyId,
-      companyName: matchedDeposit?.companyName || f.companyName || veh?.ownerCompany,
+      companyId: resolved.resolvedCompanyId,
+      companyName: resolved.resolvedCompanyName,
       amount: f.totalCost,
-      description: `BBM ${f.fuelType} ${f.volumeLiters} Liter @ ${formatRupiah(f.pricePerLiter)} - SPBU: ${f.fuelStation || 'Umum'}${matchedDeposit ? ` (Deposit: ${matchedDeposit.companyName})` : ''}`,
-      paymentMethod: f.paymentMethod || (matchedDeposit ? 'Dana Deposit Perusahaan' : 'Cash / Uang Kas'),
+      description: `BBM ${f.fuelType} ${f.volumeLiters} Liter @ ${formatRupiah(f.pricePerLiter)} - SPBU: ${f.fuelStation || 'Umum'}${resolved.resolvedCompanyName ? ` [Rekening: ${resolved.resolvedAccountName}]` : ''}`,
+      paymentMethod: f.paymentMethod || 'Rekening & Deposit Perusahaan',
       status: 'approved',
       receiptNumber: f.receiptNumber,
       receiptProofUrl: f.receiptProofUrl,
-      accountId: matchedDeposit?.id || f.accountId,
-      accountName: f.accountName || selectedAccountName
+      accountId: resolved.resolvedAccountId,
+      accountName: resolved.resolvedAccountName
     };
     const updatedFinances = [newFinance, ...asArray<OperationalFinance>(finances).filter(fin => fin.id !== newFinance.id)];
     setFinances(updatedFinances);
@@ -1418,10 +1615,10 @@ export function App() {
       'fuel',
       'create',
       'Input Pengisian BBM Solar',
-      `Pengisian solar ${f.nopol} oleh supir ${f.driverName} sebanyak ${f.volumeLiters}L (${formatRupiah(f.totalCost)}, Odo: ${f.odometer.toLocaleString()} KM)${matchedDeposit ? ` - Potong Deposit: ${matchedDeposit.companyName}` : ''}.`,
+      `Pengisian solar ${f.nopol} oleh supir ${f.driverName} sebanyak ${f.volumeLiters}L (${formatRupiah(f.totalCost)}, Odo: ${f.odometer.toLocaleString()} KM) - Rekening: ${resolved.resolvedAccountName}.`,
       f.id,
       f.nopol,
-      { volumeLiters: f.volumeLiters, totalCost: f.totalCost, odo: f.odometer, kmPerLiter: f.calculatedKmPerLiter, company: matchedDeposit?.companyName },
+      { volumeLiters: f.volumeLiters, totalCost: f.totalCost, odo: f.odometer, kmPerLiter: f.calculatedKmPerLiter, company: resolved.resolvedCompanyName, account: resolved.resolvedAccountName },
       'success'
     );
 
@@ -1432,72 +1629,89 @@ export function App() {
       accounts: updatedAccounts,
       companyDeposits: updatedCompanyDeposits
     });
-    pushToGas('addFuelLog', f);
+    pushToGas('addFuelLog', enrichedFuel);
     pushToGas('addFinance', newFinance);
     if (updatedDepObj) pushToGas('updateCompanyDeposit', updatedDepObj);
+    if (changedAccount) pushToGas('updateAccount', changedAccount);
     const updatedVeh = updatedVehicles.find(v => v.id === f.vehicleId || v.nopol === f.nopol);
     if (updatedVeh) pushToGas('updateVehicle', updatedVeh);
-    if (f.accountId && !matchedDeposit) {
-      const updatedAcc = updatedAccounts.find(a => a.id === f.accountId);
-      if (updatedAcc) pushToGas('updateAccount', updatedAcc);
-    }
-    showToast(`Pengisian BBM solar ${f.nopol} (${f.volumeLiters}L) tersimpan, Dana Deposit ${matchedDeposit?.companyName || ''} terpotong & Buku Kas Operasional terupdate!`);
+    showToast(`Pengisian BBM solar ${f.nopol} (${f.volumeLiters}L) tersimpan, Rekening Perusahaan (${resolved.resolvedAccountName}) & Spreadsheet tersinkron!`);
   };
 
   const handleUpdateFuelLog = (f: FuelLog) => {
     if (!f?.id) return;
     const targetId = String(f.id).trim();
+    const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const oldLog = fuelLogs.find(item => String(item.id).trim() === targetId);
-    const updated = fuelLogs.map(item => (String(item.id).trim() === targetId ? f : item));
-    setFuelLogs(updated);
 
     const veh = vehicles.find(v => v.id === f.vehicleId || v.nopol === f.nopol);
     const oldVeh = oldLog ? vehicles.find(v => v.id === oldLog.vehicleId || v.nopol === oldLog.nopol) : undefined;
-    const oldDep = oldLog
-      ? safeDeposits.find(d => (oldLog.companyId && d.id === oldLog.companyId) || (oldLog.accountId && d.id === oldLog.accountId)) ||
-        safeDeposits.find(d => oldLog.companyName && d.companyName.toLowerCase() === oldLog.companyName.toLowerCase()) ||
-        safeDeposits.find(d => oldVeh?.ownerCompany && d.companyName.toLowerCase() === oldVeh.ownerCompany.toLowerCase())
-      : undefined;
-    const newDep =
-      safeDeposits.find(d => (f.companyId && d.id === f.companyId) || (f.accountId && d.id === f.accountId)) ||
-      safeDeposits.find(d => f.companyName && d.companyName.toLowerCase() === f.companyName.toLowerCase()) ||
-      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
 
-    let updatedCompanyDeposits = safeDeposits;
-    if (oldDep || newDep) {
-      updatedCompanyDeposits = safeDeposits.map(dep => {
-        let bal = dep.currentBalance || 0;
-        let used = dep.totalUsed || 0;
-        let changed = false;
-        if (oldDep && dep.id === oldDep.id && oldLog) {
-          bal += oldLog.totalCost || 0;
-          used = Math.max(0, used - (oldLog.totalCost || 0));
-          changed = true;
-        }
-        if (newDep && dep.id === newDep.id) {
-          bal -= f.totalCost || 0;
-          used += f.totalCost || 0;
-          changed = true;
-        }
-        if (!changed) return dep;
-        const nextDep: CompanyDeposit = {
-          ...dep,
-          currentBalance: bal,
-          totalUsed: used,
-          status:
-            bal <= 0
-              ? 'depleted'
-              : bal <= (dep.minimumBalanceWarning || 0)
-              ? 'warning'
-              : 'active'
-        };
-        pushToGas('updateCompanyDeposit', nextDep);
-        return nextDep;
+    // 1. Revert old deduction from Rekening Perusahaan & Deposit Perusahaan
+    let workingAccounts = safeAccounts;
+    let workingDeposits = safeDeposits;
+    if (oldLog && (oldLog.totalCost || 0) > 0) {
+      const oldResolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: oldLog.accountId,
+        accountName: oldLog.accountName,
+        companyId: oldLog.companyId,
+        companyName: oldLog.companyName,
+        ownerCompany: oldVeh?.ownerCompany,
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits
       });
-      setCompanyDeposits(updatedCompanyDeposits);
-      saveStoredCompanyDeposits(updatedCompanyDeposits);
+      const reverted = applyCentralCashFlowDelta({
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits,
+        account: oldResolved.matchedAccount,
+        deposit: oldResolved.matchedDeposit,
+        amountDelta: oldLog.totalCost || 0,
+        isUsageAdjustment: true
+      });
+      workingAccounts = reverted.updatedAccounts;
+      workingDeposits = reverted.updatedDeposits;
+      if (reverted.changedAccount) pushToGas('updateAccount', reverted.changedAccount);
+      if (reverted.changedDeposit) pushToGas('updateCompanyDeposit', reverted.changedDeposit);
     }
+
+    // 2. Apply new deduction to Rekening Perusahaan & Deposit Perusahaan
+    const newResolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: f.accountId,
+      accountName: f.accountName,
+      companyId: f.companyId,
+      companyName: f.companyName,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts: workingAccounts,
+      safeDeposits: workingDeposits
+    });
+
+    const applied = applyCentralCashFlowDelta({
+      safeAccounts: workingAccounts,
+      safeDeposits: workingDeposits,
+      account: newResolved.matchedAccount,
+      deposit: newResolved.matchedDeposit,
+      amountDelta: -(f.totalCost || 0),
+      isUsageAdjustment: true
+    });
+    const updatedAccounts = applied.updatedAccounts;
+    const updatedCompanyDeposits = applied.updatedDeposits;
+    if (applied.changedAccount) pushToGas('updateAccount', applied.changedAccount);
+    if (applied.changedDeposit) pushToGas('updateCompanyDeposit', applied.changedDeposit);
+
+    setAccounts(updatedAccounts);
+    setCompanyDeposits(updatedCompanyDeposits);
+    saveStoredCompanyDeposits(updatedCompanyDeposits);
+
+    const enrichedFuel: FuelLog = {
+      ...f,
+      companyId: newResolved.resolvedCompanyId || f.companyId,
+      companyName: newResolved.resolvedCompanyName || f.companyName,
+      accountId: newResolved.resolvedAccountId || f.accountId,
+      accountName: newResolved.resolvedAccountName
+    };
+    const updated = fuelLogs.map(item => (String(item.id).trim() === targetId ? enrichedFuel : item));
+    setFuelLogs(updated);
 
     // Update linked finance record in Buku Kas Operasional
     const linkedFinanceId = `FIN-BBM-${targetId}`;
@@ -1511,16 +1725,16 @@ export function App() {
       driverName: f.driverName,
       category: 'Biaya BBM / Solar',
       type: 'expense',
-      companyId: newDep?.id || f.companyId,
-      companyName: newDep?.companyName || f.companyName || veh?.ownerCompany,
+      companyId: newResolved.resolvedCompanyId,
+      companyName: newResolved.resolvedCompanyName,
       amount: f.totalCost,
-      description: `BBM ${f.fuelType} ${f.volumeLiters} Liter @ ${formatRupiah(f.pricePerLiter)} - SPBU: ${f.fuelStation || 'Umum'}${newDep ? ` (Deposit: ${newDep.companyName})` : ''}`,
-      paymentMethod: f.paymentMethod || 'Dana Deposit Perusahaan',
+      description: `BBM ${f.fuelType} ${f.volumeLiters} Liter @ ${formatRupiah(f.pricePerLiter)} - SPBU: ${f.fuelStation || 'Umum'}${newResolved.resolvedCompanyName ? ` [Rekening: ${newResolved.resolvedAccountName}]` : ''}`,
+      paymentMethod: f.paymentMethod || 'Rekening & Deposit Perusahaan',
       status: 'approved',
       receiptNumber: f.receiptNumber,
       receiptProofUrl: f.receiptProofUrl,
-      accountId: newDep?.id || f.accountId,
-      accountName: newDep ? `Deposit: ${newDep.companyName}` : f.accountName || 'Kas Operasional Solar'
+      accountId: newResolved.resolvedAccountId,
+      accountName: newResolved.resolvedAccountName
     };
     const existingFin = asArray<OperationalFinance>(finances).some(fin => fin.id === linkedFinanceId);
     const updatedFinances = existingFin
@@ -1532,52 +1746,60 @@ export function App() {
       'fuel',
       'update',
       'Ubah Data Pengisian Solar',
-      `Pembaruan log BBM unit ${f.nopol} (${f.volumeLiters}L, ${formatRupiah(f.totalCost)}).`,
+      `Pembaruan log BBM unit ${f.nopol} (${f.volumeLiters}L, ${formatRupiah(f.totalCost)}) pada ${newResolved.resolvedAccountName}.`,
       f.id,
       f.nopol,
       undefined,
       'primary'
     );
-    persistAll({ fuelLogs: updated, finances: updatedFinances, companyDeposits: updatedCompanyDeposits });
-    pushToGas('updateFuelLog', f);
+    persistAll({
+      fuelLogs: updated,
+      finances: updatedFinances,
+      accounts: updatedAccounts,
+      companyDeposits: updatedCompanyDeposits
+    });
+    pushToGas('updateFuelLog', enrichedFuel);
     pushToGas(existingFin ? 'updateFinance' : 'addFinance', linkedFinance);
-    showToast(`Log BBM solar ${f.nopol} & Buku Kas Operasional berhasil diperbarui!`);
+    showToast(`Log BBM solar ${f.nopol}, Rekening Perusahaan & Buku Kas berhasil diperbarui!`);
   };
 
   const handleDeleteFuelLog = (id: string) => {
     const targetId = String(id || '').trim();
     if (!targetId) return;
+    const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const target = fuelLogs.find(f => String(f.id).trim() === targetId);
     const updated = fuelLogs.filter(f => String(f.id).trim() !== targetId);
     setFuelLogs(updated);
 
+    let updatedAccounts = safeAccounts;
     let updatedCompanyDeposits = safeDeposits;
     if (target && target.totalCost > 0) {
       const veh = vehicles.find(v => v.id === target.vehicleId || v.nopol === target.nopol);
-      const matchedDep =
-        safeDeposits.find(d => (target.companyId && d.id === target.companyId) || (target.accountId && d.id === target.accountId)) ||
-        safeDeposits.find(d => target.companyName && d.companyName.toLowerCase() === target.companyName.toLowerCase()) ||
-        safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
-
-      if (matchedDep) {
-        updatedCompanyDeposits = safeDeposits.map(dep => {
-          if (dep.id === matchedDep.id) {
-            const nextBal = (dep.currentBalance || 0) + target.totalCost;
-            const nextDep: CompanyDeposit = {
-              ...dep,
-              currentBalance: nextBal,
-              totalUsed: Math.max(0, (dep.totalUsed || 0) - target.totalCost),
-              status: nextBal <= (dep.minimumBalanceWarning || 0) ? 'warning' : 'active'
-            };
-            pushToGas('updateCompanyDeposit', nextDep);
-            return nextDep;
-          }
-          return dep;
-        });
-        setCompanyDeposits(updatedCompanyDeposits);
-        saveStoredCompanyDeposits(updatedCompanyDeposits);
-      }
+      const resolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: target.accountId,
+        accountName: target.accountName,
+        companyId: target.companyId,
+        companyName: target.companyName,
+        ownerCompany: veh?.ownerCompany,
+        safeAccounts,
+        safeDeposits
+      });
+      const refunded = applyCentralCashFlowDelta({
+        safeAccounts,
+        safeDeposits,
+        account: resolved.matchedAccount,
+        deposit: resolved.matchedDeposit,
+        amountDelta: target.totalCost,
+        isUsageAdjustment: true
+      });
+      updatedAccounts = refunded.updatedAccounts;
+      updatedCompanyDeposits = refunded.updatedDeposits;
+      setAccounts(updatedAccounts);
+      setCompanyDeposits(updatedCompanyDeposits);
+      saveStoredCompanyDeposits(updatedCompanyDeposits);
+      if (refunded.changedAccount) pushToGas('updateAccount', refunded.changedAccount);
+      if (refunded.changedDeposit) pushToGas('updateCompanyDeposit', refunded.changedDeposit);
     }
 
     const linkedFinanceId = `FIN-BBM-${targetId}`;
@@ -1590,100 +1812,193 @@ export function App() {
       'fuel',
       'delete',
       'Hapus Log Pengisian Solar',
-      `Penghapusan log pengisian solar unit ${target?.nopol || targetId} & pengembalian saldo deposit.`,
+      `Penghapusan log pengisian solar unit ${target?.nopol || targetId} & pengembalian saldo Rekening Perusahaan.`,
       targetId,
       target?.nopol || targetId,
       undefined,
       'danger'
     );
-    persistAll({ fuelLogs: updated, finances: updatedFinances, companyDeposits: updatedCompanyDeposits });
+    persistAll({
+      fuelLogs: updated,
+      finances: updatedFinances,
+      accounts: updatedAccounts,
+      companyDeposits: updatedCompanyDeposits
+    });
     pushToGas('deleteFuelLog', { id: targetId });
     pushToGas('deleteFinance', { id: linkedFinanceId });
-    showToast(`Log BBM ${target?.nopol || targetId} dihapus & saldo deposit dikembalikan`, 'info');
+    showToast(`Log BBM ${target?.nopol || targetId} dihapus & saldo Rekening Perusahaan dikembalikan`, 'info');
   };
 
-  // --- Handlers: Finance ---
+  // --- Handlers: Finance (Centralized Cash Flow Ledger) ---
   const handleAddFinance = (fin: OperationalFinance) => {
     const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
-    const updatedFinances = [fin, ...finances];
+    const veh = vehicles.find(v => v.id === fin.vehicleId || v.nopol === fin.nopol);
+
+    const resolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: fin.accountId,
+      accountName: fin.accountName,
+      companyId: fin.companyId,
+      companyName: fin.companyName,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts,
+      safeDeposits
+    });
+
+    const enrichedFinance: OperationalFinance = {
+      ...fin,
+      accountId: resolved.resolvedAccountId || fin.accountId,
+      accountName: resolved.resolvedAccountName,
+      companyId: resolved.resolvedCompanyId || fin.companyId,
+      companyName: resolved.resolvedCompanyName || fin.companyName
+    };
+
+    const updatedFinances = [enrichedFinance, ...finances];
     setFinances(updatedFinances);
 
-    let updatedAccounts = safeAccounts;
-    if (fin.accountId) {
-      updatedAccounts = safeAccounts.map(a => {
-        if (a.id === fin.accountId) {
-          const delta = fin.type === 'income' ? fin.amount : -fin.amount;
-          return { ...a, currentBalance: a.currentBalance + delta };
-        }
-        return a;
-      });
-      setAccounts(updatedAccounts);
-    }
+    const amountDelta = fin.type === 'income' ? fin.amount : -fin.amount;
+    const {
+      updatedAccounts,
+      updatedDeposits,
+      changedAccount,
+      changedDeposit
+    } = applyCentralCashFlowDelta({
+      safeAccounts,
+      safeDeposits,
+      account: resolved.matchedAccount,
+      deposit: resolved.matchedDeposit,
+      amountDelta,
+      isUsageAdjustment: fin.type === 'expense'
+    });
 
-    // Auto-deduct or credit Corporate Deposit balance if assigned to a company or company account
-    let updatedDeposits = safeDeposits;
-    const matchedAccount = safeAccounts.find(a => a.id === fin.accountId);
-    const targetCompId = fin.companyId || matchedAccount?.companyId;
-    const targetCompName = fin.companyName || matchedAccount?.companyName;
-
-    if (targetCompId || targetCompName) {
-      updatedDeposits = safeDeposits.map(c => {
-        if ((targetCompId && c.id === targetCompId) || (targetCompName && c.companyName.toLowerCase() === targetCompName.toLowerCase())) {
-          if (fin.type === 'expense') {
-            return {
-              ...c,
-              currentBalance: c.currentBalance - fin.amount,
-              totalUsed: (c.totalUsed || 0) + fin.amount
-            };
-          } else if (fin.type === 'income') {
-            return {
-              ...c,
-              currentBalance: c.currentBalance + fin.amount,
-              totalTopUp: (c.totalTopUp || 0) + fin.amount
-            };
-          }
-        }
-        return c;
-      });
-      setCompanyDeposits(updatedDeposits);
-      saveStoredCompanyDeposits(updatedDeposits);
-    }
+    setAccounts(updatedAccounts);
+    setCompanyDeposits(updatedDeposits);
+    saveStoredCompanyDeposits(updatedDeposits);
 
     createActivityLog(
       'finance',
       'create',
-      fin.type === 'income' ? 'Pemasukan Kas Baru' : 'Pengeluaran Kas Baru',
-      `Pencatatan ${fin.type === 'income' ? 'pemasukan' : 'pengeluaran'} [${fin.category}] sebesar ${formatRupiah(fin.amount)} (${fin.description})${fin.companyName ? ` - Beban Deposit: ${fin.companyName}` : ''}${fin.receiptProofUrl ? ' (Bukti Nota Terlampir)' : ''}.`,
-      fin.id,
-      fin.nopol || fin.category,
-      { type: fin.type, amount: fin.amount, category: fin.category, account: fin.accountName, company: fin.companyName, hasReceipt: Boolean(fin.receiptProofUrl) },
+      fin.type === 'income' ? 'Pemasukan Kas Rekening Perusahaan' : 'Pengeluaran Kas Rekening Perusahaan',
+      `Pencatatan ${fin.type === 'income' ? 'pemasukan' : 'pengeluaran'} [${fin.category}] sebesar ${formatRupiah(fin.amount)} (${fin.description}) pada Rekening: ${resolved.resolvedAccountName}${resolved.resolvedCompanyName ? ` [${resolved.resolvedCompanyName}]` : ''}.`,
+      enrichedFinance.id,
+      enrichedFinance.nopol || enrichedFinance.category,
+      {
+        type: enrichedFinance.type,
+        amount: enrichedFinance.amount,
+        category: enrichedFinance.category,
+        account: resolved.resolvedAccountName,
+        company: resolved.resolvedCompanyName,
+        hasReceipt: Boolean(enrichedFinance.receiptProofUrl)
+      },
       fin.type === 'income' ? 'success' : 'warning'
     );
 
-    persistAll({ finances: updatedFinances, accounts: updatedAccounts, companyDeposits: updatedDeposits });
-    pushToGas('addFinance', fin);
-    showToast(`Transaksi ${fin.category} (${formatRupiah(fin.amount)}) berhasil dicatat!`);
+    persistAll({
+      finances: updatedFinances,
+      accounts: updatedAccounts,
+      companyDeposits: updatedDeposits
+    });
+    pushToGas('addFinance', enrichedFinance);
+    if (changedAccount) pushToGas('updateAccount', changedAccount);
+    if (changedDeposit) pushToGas('updateCompanyDeposit', changedDeposit);
+    showToast(`Transaksi ${fin.category} (${formatRupiah(fin.amount)}) tercatat pada ${resolved.resolvedAccountName} & tersinkron ke Spreadsheet!`);
   };
 
   const handleUpdateFinance = (fin: OperationalFinance) => {
     if (!fin?.id) return;
     const targetId = String(fin.id).trim();
-    const updated = finances.map(item => (String(item.id).trim() === targetId ? fin : item));
+    const safeAccounts = asArray<FinancialAccount>(accounts);
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
+    const oldFin = finances.find(item => String(item.id).trim() === targetId);
+    const veh = vehicles.find(v => v.id === fin.vehicleId || v.nopol === fin.nopol);
+    const oldVeh = oldFin ? vehicles.find(v => v.id === oldFin.vehicleId || v.nopol === oldFin.nopol) : undefined;
+
+    let workingAccounts = safeAccounts;
+    let workingDeposits = safeDeposits;
+
+    // 1. Revert old transaction delta if amount/type/account/company changed
+    if (oldFin && (oldFin.amount || 0) > 0) {
+      const oldResolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: oldFin.accountId,
+        accountName: oldFin.accountName,
+        companyId: oldFin.companyId,
+        companyName: oldFin.companyName,
+        ownerCompany: oldVeh?.ownerCompany,
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits
+      });
+      const revertDelta = oldFin.type === 'income' ? -(oldFin.amount || 0) : (oldFin.amount || 0);
+      const reverted = applyCentralCashFlowDelta({
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits,
+        account: oldResolved.matchedAccount,
+        deposit: oldResolved.matchedDeposit,
+        amountDelta: revertDelta,
+        isUsageAdjustment: oldFin.type === 'expense'
+      });
+      workingAccounts = reverted.updatedAccounts;
+      workingDeposits = reverted.updatedDeposits;
+      if (reverted.changedAccount) pushToGas('updateAccount', reverted.changedAccount);
+      if (reverted.changedDeposit) pushToGas('updateCompanyDeposit', reverted.changedDeposit);
+    }
+
+    // 2. Apply new transaction delta
+    const newResolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: fin.accountId,
+      accountName: fin.accountName,
+      companyId: fin.companyId,
+      companyName: fin.companyName,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts: workingAccounts,
+      safeDeposits: workingDeposits
+    });
+
+    const newDelta = fin.type === 'income' ? (fin.amount || 0) : -(fin.amount || 0);
+    const applied = applyCentralCashFlowDelta({
+      safeAccounts: workingAccounts,
+      safeDeposits: workingDeposits,
+      account: newResolved.matchedAccount,
+      deposit: newResolved.matchedDeposit,
+      amountDelta: newDelta,
+      isUsageAdjustment: fin.type === 'expense'
+    });
+
+    const updatedAccounts = applied.updatedAccounts;
+    const updatedDeposits = applied.updatedDeposits;
+    setAccounts(updatedAccounts);
+    setCompanyDeposits(updatedDeposits);
+    saveStoredCompanyDeposits(updatedDeposits);
+    if (applied.changedAccount) pushToGas('updateAccount', applied.changedAccount);
+    if (applied.changedDeposit) pushToGas('updateCompanyDeposit', applied.changedDeposit);
+
+    const enrichedFinance: OperationalFinance = {
+      ...fin,
+      accountId: newResolved.resolvedAccountId || fin.accountId,
+      accountName: newResolved.resolvedAccountName,
+      companyId: newResolved.resolvedCompanyId || fin.companyId,
+      companyName: newResolved.resolvedCompanyName || fin.companyName
+    };
+
+    const updated = finances.map(item => (String(item.id).trim() === targetId ? enrichedFinance : item));
     setFinances(updated);
+
     createActivityLog(
       'finance',
       'update',
-      'Ubah Transaksi Kas',
-      `Pembaruan catatan transaksi ${fin.category} (${formatRupiah(fin.amount)}).`,
+      'Ubah Transaksi Kas Rekening Perusahaan',
+      `Pembaruan catatan transaksi ${fin.category} (${formatRupiah(fin.amount)}) pada ${newResolved.resolvedAccountName}.`,
       fin.id,
       fin.category,
       undefined,
       'primary'
     );
-    persistAll({ finances: updated });
-    pushToGas('updateFinance', fin);
-    showToast(`Data transaksi ${fin.category} berhasil diperbarui!`);
+    persistAll({
+      finances: updated,
+      accounts: updatedAccounts,
+      companyDeposits: updatedDeposits
+    });
+    pushToGas('updateFinance', enrichedFinance);
+    showToast(`Data transaksi ${fin.category} & saldo Rekening Perusahaan berhasil diperbarui!`);
   };
 
   const handleDeleteFinance = (id: string) => {
@@ -1695,53 +2010,42 @@ export function App() {
     const updated = finances.filter(f => String(f.id).trim() !== targetId);
     setFinances(updated);
 
-    // Revert account balance
     let updatedAccounts = safeAccounts;
-    if (target?.accountId && target.amount > 0) {
-      updatedAccounts = safeAccounts.map(a => {
-        if (a.id === target.accountId) {
-          const delta = target.type === 'income' ? -target.amount : target.amount;
-          return { ...a, currentBalance: a.currentBalance + delta };
-        }
-        return a;
-      });
-      setAccounts(updatedAccounts);
-    }
-
-    // Refund corporate deposit if expense or income is removed
     let updatedDeposits = safeDeposits;
-    const matchedAccount = safeAccounts.find(a => a.id === target?.accountId);
-    const targetCompId = target?.companyId || matchedAccount?.companyId;
-    const targetCompName = target?.companyName || matchedAccount?.companyName;
-
-    if (targetCompId || targetCompName) {
-      updatedDeposits = safeDeposits.map(c => {
-        if ((targetCompId && c.id === targetCompId) || (targetCompName && c.companyName.toLowerCase() === targetCompName.toLowerCase())) {
-          if (target?.type === 'expense') {
-            return {
-              ...c,
-              currentBalance: c.currentBalance + target.amount,
-              totalUsed: Math.max(0, (c.totalUsed || 0) - target.amount)
-            };
-          } else if (target?.type === 'income') {
-            return {
-              ...c,
-              currentBalance: c.currentBalance - target.amount,
-              totalTopUp: Math.max(0, (c.totalTopUp || 0) - target.amount)
-            };
-          }
-        }
-        return c;
+    if (target && target.amount > 0) {
+      const veh = vehicles.find(v => v.id === target.vehicleId || v.nopol === target.nopol);
+      const resolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: target.accountId,
+        accountName: target.accountName,
+        companyId: target.companyId,
+        companyName: target.companyName,
+        ownerCompany: veh?.ownerCompany,
+        safeAccounts,
+        safeDeposits
       });
+      const revertDelta = target.type === 'income' ? -target.amount : target.amount;
+      const reverted = applyCentralCashFlowDelta({
+        safeAccounts,
+        safeDeposits,
+        account: resolved.matchedAccount,
+        deposit: resolved.matchedDeposit,
+        amountDelta: revertDelta,
+        isUsageAdjustment: target.type === 'expense'
+      });
+      updatedAccounts = reverted.updatedAccounts;
+      updatedDeposits = reverted.updatedDeposits;
+      setAccounts(updatedAccounts);
       setCompanyDeposits(updatedDeposits);
       saveStoredCompanyDeposits(updatedDeposits);
+      if (reverted.changedAccount) pushToGas('updateAccount', reverted.changedAccount);
+      if (reverted.changedDeposit) pushToGas('updateCompanyDeposit', reverted.changedDeposit);
     }
 
     createActivityLog(
       'finance',
       'delete',
       'Hapus Transaksi Keuangan',
-      `Penghapusan catatan transaksi ${target?.category || ''} sebesar ${formatRupiah(target?.amount || 0)}.`,
+      `Penghapusan catatan transaksi ${target?.category || ''} sebesar ${formatRupiah(target?.amount || 0)} & sinkronisasi saldo Rekening Perusahaan.`,
       targetId,
       target?.category || targetId,
       undefined,
@@ -1749,27 +2053,136 @@ export function App() {
     );
     persistAll({ finances: updated, accounts: updatedAccounts, companyDeposits: updatedDeposits });
     pushToGas('deleteFinance', { id: targetId });
-    showToast(`Transaksi ${target?.category || targetId} dihapus`, 'info');
+    showToast(`Transaksi ${target?.category || targetId} dihapus & saldo Rekening Perusahaan disesuaikan`, 'info');
   };
 
   // --- Handlers: Corporate Client Deposits ---
   const handleAddCompanyDeposit = (dep: CompanyDeposit) => {
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
+    const safeAccounts = asArray<FinancialAccount>(accounts);
     const updated = [dep, ...safeDeposits];
     setCompanyDeposits(updated);
+    saveStoredCompanyDeposits(updated);
+
+    let updatedAccounts = safeAccounts;
+    let targetAccount = safeAccounts.find(
+      a =>
+        a.companyId === dep.id ||
+        (a.companyName && a.companyName.toLowerCase() === dep.companyName.toLowerCase())
+    );
+    let newlyCreatedAccount: FinancialAccount | undefined;
+    let changedExistingAccount: FinancialAccount | undefined;
+
+    if (!targetAccount) {
+      // Automatically create a dedicated Rekening Perusahaan for this company so all its cash flows are centralized
+      newlyCreatedAccount = {
+        id: `ACC-${dep.companyCode || Date.now().toString().slice(-4)}`,
+        accountName: `Rekening Operasional ${dep.companyName}`,
+        accountNumber: `GIRO-${dep.companyCode || 'CORP'}`,
+        bankOrProvider: 'Rekening Bank Perusahaan',
+        accountType: 'bank',
+        companyId: dep.id,
+        companyName: dep.companyName,
+        initialBalance: Number(dep.initialDeposit) || 0,
+        currentBalance: Number(dep.currentBalance ?? dep.initialDeposit) || 0,
+        isActive: true,
+        color: '#2563eb',
+        notes: `Rekening terpusat untuk arus kas & deposit ${dep.companyName}`,
+        createdAt: new Date().toISOString().slice(0, 10)
+      };
+      targetAccount = newlyCreatedAccount;
+      updatedAccounts = [newlyCreatedAccount, ...safeAccounts];
+      setAccounts(updatedAccounts);
+    } else if ((dep.initialDeposit || 0) > 0) {
+      updatedAccounts = safeAccounts.map(a => {
+        if (a.id === targetAccount?.id) {
+          const nextAcc = {
+            ...a,
+            companyId: dep.id,
+            companyName: dep.companyName,
+            currentBalance: (Number(a.currentBalance) || 0) + (Number(dep.initialDeposit) || 0)
+          };
+          changedExistingAccount = nextAcc;
+          return nextAcc;
+        }
+        return a;
+      });
+      setAccounts(updatedAccounts);
+    }
+
+    let updatedFinances = asArray<OperationalFinance>(finances);
+    let initialDepositTx: OperationalFinance | undefined;
+    let updatedTopUps = asArray<DepositTopUpRecord>(depositTopUps);
+    let initialTopUpRec: DepositTopUpRecord | undefined;
+
+    if ((dep.initialDeposit || 0) > 0) {
+      const today = new Date().toISOString().slice(0, 10);
+      initialDepositTx = {
+        id: `FIN-INITDEP-${dep.id}`,
+        date: today,
+        vehicleId: 'POOL-GENERAL',
+        nopol: 'KAS REKENING PERUSAHAAN',
+        driverName: dep.picName || 'PIC Perusahaan',
+        category: 'Top-Up Saldo Deposit Rekanan',
+        type: 'income',
+        incomeSourceType: 'deposit_topup',
+        companyId: dep.id,
+        companyName: dep.companyName,
+        customerOrPayer: dep.companyName,
+        amount: Number(dep.initialDeposit) || 0,
+        tripCode: `INIT-${dep.companyCode}`,
+        description: `Setoran Saldo Deposit Awal ${dep.companyName} (${dep.companyCode}) Masuk ke Rekening Perusahaan (${targetAccount.accountName})`,
+        paymentMethod: 'Transfer Rekening Perusahaan',
+        status: 'approved',
+        receiptNumber: `SETOR-AWAL-${dep.companyCode}`,
+        accountId: targetAccount.id,
+        accountName: targetAccount.accountName,
+        isReceiptVerified: true
+      };
+      updatedFinances = [initialDepositTx, ...updatedFinances.filter(f => f.id !== initialDepositTx?.id)];
+      setFinances(updatedFinances);
+
+      initialTopUpRec = {
+        id: `TOP-INIT-${dep.id}`,
+        companyId: dep.id,
+        companyName: dep.companyName,
+        date: today,
+        amount: Number(dep.initialDeposit) || 0,
+        transferProofNumber: `SETOR-AWAL-${dep.companyCode}`,
+        bankAccountId: targetAccount.id,
+        bankAccountName: targetAccount.accountName,
+        paymentMethod: 'Transfer Rekening Perusahaan',
+        notes: `Setoran deposit awal registrasi perusahaan ${dep.companyName}`,
+        createdAt: today
+      };
+      updatedTopUps = [initialTopUpRec, ...updatedTopUps];
+      setDepositTopUps(updatedTopUps);
+      saveStoredDepositTopUpHistory(updatedTopUps);
+    }
+
     createActivityLog(
       'finance',
       'create',
-      'Tambah Rekanan Deposit Baru',
-      `Pendaftaran rekanan klien deposit baru: ${dep.companyName} (${dep.companyCode}) dengan saldo awal ${formatRupiah(dep.initialDeposit)}.`,
+      'Tambah Perusahaan Deposit & Rekening Terpusat',
+      `Pendaftaran perusahaan deposit baru: ${dep.companyName} (${dep.companyCode}) dengan saldo awal ${formatRupiah(dep.initialDeposit)} terpusat pada rekening ${targetAccount.accountName}.`,
       dep.id,
       dep.companyName,
-      { initialDeposit: dep.initialDeposit, pic: dep.picName },
+      { initialDeposit: dep.initialDeposit, pic: dep.picName, account: targetAccount.accountName },
       'success'
     );
-    persistAll({ companyDeposits: updated });
+
+    persistAll({
+      companyDeposits: updated,
+      accounts: updatedAccounts,
+      finances: updatedFinances,
+      depositTopUps: updatedTopUps
+    });
     pushToGas('addCompanyDeposit', dep);
-    showToast(`Perusahaan rekanan ${dep.companyName} berhasil didaftarkan!`);
+    if (newlyCreatedAccount) pushToGas('addAccount', newlyCreatedAccount);
+    if (changedExistingAccount) pushToGas('updateAccount', changedExistingAccount);
+    if (initialDepositTx) pushToGas('addFinance', initialDepositTx);
+    if (initialTopUpRec) pushToGas('addDepositTopUp', initialTopUpRec);
+    showToast(`Perusahaan ${dep.companyName} & Rekening Terpusat (${targetAccount.accountName}) berhasil disimpan ke Spreadsheet!`);
   };
 
   const handleUpdateCompanyDeposit = (dep: CompanyDeposit) => {
@@ -1778,6 +2191,7 @@ export function App() {
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const updated = safeDeposits.map(c => (String(c.id).trim() === targetId ? dep : c));
     setCompanyDeposits(updated);
+    saveStoredCompanyDeposits(updated);
     createActivityLog(
       'finance',
       'update',
@@ -1800,6 +2214,7 @@ export function App() {
     const target = safeDeposits.find(c => String(c.id).trim() === targetId);
     const updated = safeDeposits.filter(c => String(c.id).trim() !== targetId);
     setCompanyDeposits(updated);
+    saveStoredCompanyDeposits(updated);
     createActivityLog(
       'finance',
       'delete',
@@ -1826,24 +2241,48 @@ export function App() {
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const safeAccounts = asArray<FinancialAccount>(accounts);
     const targetComp = safeDeposits.find(c => c.id === companyId);
+
+    const resolved = resolveCentralCompanyAccountAndDeposit({
+      accountId,
+      companyId,
+      companyName: targetComp?.companyName,
+      safeAccounts,
+      safeDeposits
+    });
+
+    const today = new Date().toISOString().slice(0, 10);
+    let updatedDepObj: CompanyDeposit | undefined;
     const updatedDeposits = safeDeposits.map(c => {
       if (c.id === companyId) {
-        return {
+        const nextBal = (Number(c.currentBalance) || 0) + amount;
+        const nextDep: CompanyDeposit = {
           ...c,
-          currentBalance: c.currentBalance + amount,
-          totalTopUp: c.totalTopUp + amount,
-          lastTopUpDate: new Date().toISOString().slice(0, 10)
+          currentBalance: nextBal,
+          totalTopUp: (Number(c.totalTopUp) || 0) + amount,
+          lastTopUpDate: today,
+          status:
+            nextBal <= 0
+              ? 'depleted'
+              : nextBal <= (c.minimumBalanceWarning || 0)
+              ? 'warning'
+              : 'active'
         };
+        updatedDepObj = nextDep;
+        return nextDep;
       }
       return c;
     });
     setCompanyDeposits(updatedDeposits);
+    saveStoredCompanyDeposits(updatedDeposits);
 
-    let selectedAccName = 'Kasir Utama Pool';
+    let updatedAccObj: FinancialAccount | undefined;
+    const targetAccountId = resolved.matchedAccount?.id || accountId;
+    const selectedAccName = resolved.resolvedAccountName;
     const updatedAccounts = safeAccounts.map(a => {
-      if (a.id === accountId) {
-        selectedAccName = a.accountName;
-        return { ...a, currentBalance: a.currentBalance + amount };
+      if (a.id === targetAccountId) {
+        const nextAcc = { ...a, currentBalance: (Number(a.currentBalance) || 0) + amount };
+        updatedAccObj = nextAcc;
+        return nextAcc;
       }
       return a;
     });
@@ -1852,13 +2291,14 @@ export function App() {
     const now = new Date();
     const pad = (n: number) => n.toString().padStart(2, '0');
     const timestamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    const proofNumber = 'SETOR-' + Date.now().toString().slice(-5);
 
-    // Auto-create top-up income transaction
+    // Auto-create top-up income transaction in Buku Kas Operasional
     const topUpTx: OperationalFinance = {
-      id: 'TOPUP-' + Date.now().toString().slice(-4),
-      date: new Date().toISOString().slice(0, 10),
+      id: 'TOPUP-' + Date.now().toString().slice(-5),
+      date: today,
       vehicleId: 'POOL-GENERAL',
-      nopol: 'KAS OPERASIONAL POOL',
+      nopol: 'KAS REKENING PERUSAHAAN',
       driverName: targetComp?.picName || 'PIC Rekanan',
       category: 'Top-Up Saldo Deposit Rekanan',
       type: 'income',
@@ -1868,11 +2308,11 @@ export function App() {
       customerOrPayer: targetComp?.companyName,
       amount,
       tripCode: 'DEP-' + Date.now().toString().slice(-6),
-      description: notes || `Top-up dana cadangan deposit operasional ${targetComp?.companyName}`,
+      description: `${notes || `Top-up dana deposit operasional ${targetComp?.companyName}`} (Masuk ke Rekening: ${selectedAccName})`,
       paymentMethod,
       status: 'approved',
-      receiptNumber: 'SETOR-' + Date.now().toString().slice(-5),
-      accountId,
+      receiptNumber: proofNumber,
+      accountId: targetAccountId,
       accountName: selectedAccName,
       receiptProofUrl,
       isReceiptVerified: true,
@@ -1882,70 +2322,149 @@ export function App() {
     const updatedFinances = [topUpTx, ...finances];
     setFinances(updatedFinances);
 
+    // Also record in Riwayat Top-Up Deposit (depositTopUps)
+    const topUpRecord: DepositTopUpRecord = {
+      id: 'TOP-' + Date.now().toString().slice(-6),
+      companyId,
+      companyName: targetComp?.companyName || '',
+      date: today,
+      amount,
+      transferProofNumber: proofNumber,
+      bankAccountId: targetAccountId,
+      bankAccountName: selectedAccName,
+      paymentMethod,
+      receiptProofUrl,
+      notes: notes || `Top-up saldo deposit operasional ${targetComp?.companyName}`,
+      createdAt: today
+    };
+    const updatedTopUps = [topUpRecord, ...asArray<DepositTopUpRecord>(depositTopUps)];
+    setDepositTopUps(updatedTopUps);
+    saveStoredDepositTopUpHistory(updatedTopUps);
+
     createActivityLog(
       'finance',
       'create',
-      'Top-Up Deposit Perusahaan',
-      `Penerimaan dana top-up deposit ${targetComp?.companyName} sebesar ${formatRupiah(amount)} via ${paymentMethod} masuk ke ${selectedAccName}.`,
+      'Top-Up Deposit Masuk ke Rekening Perusahaan',
+      `Penerimaan dana top-up deposit ${targetComp?.companyName} sebesar ${formatRupiah(amount)} via ${paymentMethod} masuk ke Rekening Perusahaan ${selectedAccName}.`,
       topUpTx.id,
       targetComp?.companyName || 'Deposit Rekanan',
       { amount, company: targetComp?.companyName, account: selectedAccName },
       'success'
     );
 
-    const updatedDepObj = updatedDeposits.find(c => c.id === companyId);
-    const updatedAccObj = updatedAccounts.find(a => a.id === accountId);
-    persistAll({ finances: updatedFinances, accounts: updatedAccounts, companyDeposits: updatedDeposits });
+    persistAll({
+      finances: updatedFinances,
+      accounts: updatedAccounts,
+      companyDeposits: updatedDeposits,
+      depositTopUps: updatedTopUps
+    });
     pushToGas('topUpCompanyDeposit', {
       companyId,
       amount,
       paymentMethod,
-      accountId,
+      accountId: targetAccountId,
       notes,
       updatedDeposit: updatedDepObj,
       topUpTx,
       updatedAccount: updatedAccObj
     });
-    showToast(`Top-Up ${formatRupiah(amount)} untuk ${targetComp?.companyName} berhasil diproses!`);
+    pushToGas('addDepositTopUp', topUpRecord);
+    if (updatedDepObj) pushToGas('updateCompanyDeposit', updatedDepObj);
+    if (updatedAccObj) pushToGas('updateAccount', updatedAccObj);
+    pushToGas('addFinance', topUpTx);
+    showToast(`Top-Up ${formatRupiah(amount)} untuk ${targetComp?.companyName} masuk ke ${selectedAccName} & tersimpan di Spreadsheet!`);
   };
 
-  // --- Handlers: Accounts (Kas & Bank) ---
+  // --- Handlers: Accounts (Rekening Perusahaan & Kas) ---
   const handleAddAccount = (acc: FinancialAccount) => {
-    const updatedAcc = [acc, ...accounts];
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
+    const matchedComp = safeDeposits.find(
+      c =>
+        (acc.companyId && c.id === acc.companyId) ||
+        (acc.companyName && c.companyName.toLowerCase() === acc.companyName.toLowerCase())
+    );
+    const enrichedAcc: FinancialAccount = {
+      ...acc,
+      companyId: acc.companyId || matchedComp?.id,
+      companyName: acc.companyName || matchedComp?.companyName || 'PT Transindo Logistik'
+    };
+    const updatedAcc = [enrichedAcc, ...accounts];
     setAccounts(updatedAcc);
+
+    let updatedFinances = asArray<OperationalFinance>(finances);
+    let initAccFinance: OperationalFinance | undefined;
+    if ((enrichedAcc.initialBalance || 0) > 0) {
+      initAccFinance = {
+        id: `FIN-INITACC-${enrichedAcc.id}`,
+        date: enrichedAcc.createdAt || new Date().toISOString().slice(0, 10),
+        vehicleId: 'POOL-GENERAL',
+        nopol: 'KAS REKENING PERUSAHAAN',
+        driverName: 'Kasir / Finance',
+        category: 'Saldo Awal Rekening Perusahaan' as any,
+        type: 'income',
+        incomeSourceType: 'non_rental',
+        companyId: enrichedAcc.companyId,
+        companyName: enrichedAcc.companyName,
+        customerOrPayer: enrichedAcc.companyName,
+        amount: Number(enrichedAcc.initialBalance) || 0,
+        tripCode: `OPEN-${enrichedAcc.id}`,
+        description: `Pembukaan Saldo Awal Rekening Perusahaan: ${enrichedAcc.accountName} (${enrichedAcc.bankOrProvider} - ${enrichedAcc.accountNumber})`,
+        paymentMethod: 'Saldo Awal Rekening',
+        status: 'approved',
+        receiptNumber: `OPEN-${enrichedAcc.accountNumber}`,
+        accountId: enrichedAcc.id,
+        accountName: enrichedAcc.accountName,
+        isReceiptVerified: true
+      };
+      updatedFinances = [initAccFinance, ...updatedFinances];
+      setFinances(updatedFinances);
+    }
+
     createActivityLog(
       'finance',
       'create',
-      'Tambah Rekening Kas/Bank',
-      `Pembuatan master rekening baru: ${acc.accountName} (Saldo awal: ${formatRupiah(acc.currentBalance)}).`,
-      acc.id,
-      acc.accountName,
-      { balance: acc.currentBalance, type: acc.accountType },
+      'Tambah Rekening Perusahaan',
+      `Pembuatan master rekening perusahaan baru: ${enrichedAcc.accountName} [${enrichedAcc.companyName}] (Saldo awal: ${formatRupiah(enrichedAcc.currentBalance)}).`,
+      enrichedAcc.id,
+      enrichedAcc.accountName,
+      { balance: enrichedAcc.currentBalance, type: enrichedAcc.accountType, company: enrichedAcc.companyName },
       'success'
     );
-    persistAll({ accounts: updatedAcc });
-    pushToGas('addAccount', acc);
-    showToast(`Akun rekening ${acc.accountName} berhasil ditambahkan!`);
+    persistAll({ accounts: updatedAcc, finances: updatedFinances });
+    pushToGas('addAccount', enrichedAcc);
+    if (initAccFinance) pushToGas('addFinance', initAccFinance);
+    showToast(`Rekening Perusahaan ${enrichedAcc.accountName} berhasil ditambahkan & tersimpan di Spreadsheet!`);
   };
 
   const handleUpdateAccount = (acc: FinancialAccount) => {
     if (!acc?.id) return;
     const targetId = String(acc.id).trim();
-    const updatedAcc = accounts.map(a => (String(a.id).trim() === targetId ? acc : a));
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
+    const matchedComp = safeDeposits.find(
+      c =>
+        (acc.companyId && c.id === acc.companyId) ||
+        (acc.companyName && c.companyName.toLowerCase() === acc.companyName.toLowerCase())
+    );
+    const enrichedAcc: FinancialAccount = {
+      ...acc,
+      companyId: acc.companyId || matchedComp?.id,
+      companyName: acc.companyName || matchedComp?.companyName || 'PT Transindo Logistik'
+    };
+    const updatedAcc = accounts.map(a => (String(a.id).trim() === targetId ? enrichedAcc : a));
     setAccounts(updatedAcc);
     createActivityLog(
       'finance',
       'update',
-      'Ubah Data Rekening',
-      `Pembaruan informasi rekening pembukuan ${acc.accountName}.`,
-      acc.id,
-      acc.accountName,
+      'Ubah Data Rekening Perusahaan',
+      `Pembaruan informasi rekening perusahaan ${enrichedAcc.accountName} (Saldo: ${formatRupiah(enrichedAcc.currentBalance)}).`,
+      enrichedAcc.id,
+      enrichedAcc.accountName,
       undefined,
       'primary'
     );
     persistAll({ accounts: updatedAcc });
-    pushToGas('updateAccount', acc);
-    showToast(`Akun rekening ${acc.accountName} berhasil diperbarui!`);
+    pushToGas('updateAccount', enrichedAcc);
+    showToast(`Rekening Perusahaan ${enrichedAcc.accountName} berhasil diperbarui!`);
   };
 
   const handleDeleteAccount = (id: string) => {
@@ -1957,8 +2476,8 @@ export function App() {
     createActivityLog(
       'finance',
       'delete',
-      'Hapus Rekening Kas/Bank',
-      `Penghapusan akun rekening pembukuan ${target?.accountName || targetId}.`,
+      'Hapus Rekening Perusahaan',
+      `Penghapusan akun rekening perusahaan ${target?.accountName || targetId}.`,
       targetId,
       target?.accountName || targetId,
       undefined,
@@ -1966,43 +2485,82 @@ export function App() {
     );
     persistAll({ accounts: updatedAcc });
     pushToGas('deleteAccount', { id: targetId });
-    showToast('Akun kas/bank berhasil dihapus', 'info');
+    showToast('Rekening perusahaan berhasil dihapus', 'info');
   };
 
   const handleTransferBalance = (fromAccId: string, toAccId: string, amount: number, notes: string) => {
     const fromAcc = accounts.find(a => a.id === fromAccId);
     const toAcc = accounts.find(a => a.id === toAccId);
 
+    let updatedFromAcc: FinancialAccount | undefined;
+    let updatedToAcc: FinancialAccount | undefined;
     const updatedAcc = accounts.map(a => {
-      if (a.id === fromAccId) return { ...a, currentBalance: a.currentBalance - amount };
-      if (a.id === toAccId) return { ...a, currentBalance: a.currentBalance + amount };
+      if (a.id === fromAccId) {
+        updatedFromAcc = { ...a, currentBalance: a.currentBalance - amount };
+        return updatedFromAcc;
+      }
+      if (a.id === toAccId) {
+        updatedToAcc = { ...a, currentBalance: a.currentBalance + amount };
+        return updatedToAcc;
+      }
       return a;
     });
     setAccounts(updatedAcc);
 
-    // Catat mutasi kas
-    const transferTx: OperationalFinance = {
-      id: 'FIN-TRF-' + Date.now().toString().slice(-4),
-      date: new Date().toISOString().split('T')[0],
-      vehicleId: '',
-      nopol: '-',
+    const today = new Date().toISOString().split('T')[0];
+    const trfCode = 'TRF-' + Date.now().toString().slice(-5);
+
+    // Catat mutasi keluar dari rekening asal & mutasi masuk ke rekening tujuan
+    const transferOutTx: OperationalFinance = {
+      id: `FIN-TRFOUT-${Date.now().toString().slice(-5)}`,
+      date: today,
+      vehicleId: 'POOL-GENERAL',
+      nopol: 'MUTASI REKENING',
       driverName: 'Kasir / Finance',
-      category: 'Lain-lain',
+      category: 'Mutasi Keluar Antar Rekening' as any,
       type: 'expense',
-      amount: amount,
-      description: `Mutasi Saldo: ${fromAcc?.accountName || fromAccId} -> ${toAcc?.accountName || toAccId} (${notes})`,
-      paymentMethod: 'Transfer',
+      companyId: fromAcc?.companyId,
+      companyName: fromAcc?.companyName,
+      amount,
+      tripCode: trfCode,
+      description: `Mutasi Saldo Keluar: ${fromAcc?.accountName || fromAccId} -> ${toAcc?.accountName || toAccId} (${notes || 'Transfer internal'})`,
+      paymentMethod: 'Transfer Rekening Perusahaan',
       status: 'approved',
+      receiptNumber: trfCode,
       accountId: fromAccId,
-      accountName: fromAcc?.accountName
+      accountName: fromAcc?.accountName,
+      isReceiptVerified: true
     };
-    const updatedFin = [transferTx, ...finances];
+
+    const transferInTx: OperationalFinance = {
+      id: `FIN-TRFIN-${Date.now().toString().slice(-5)}`,
+      date: today,
+      vehicleId: 'POOL-GENERAL',
+      nopol: 'MUTASI REKENING',
+      driverName: 'Kasir / Finance',
+      category: 'Mutasi Masuk Antar Rekening' as any,
+      type: 'income',
+      incomeSourceType: 'non_rental',
+      companyId: toAcc?.companyId,
+      companyName: toAcc?.companyName,
+      amount,
+      tripCode: trfCode,
+      description: `Mutasi Saldo Masuk: Dari ${fromAcc?.accountName || fromAccId} ke ${toAcc?.accountName || toAccId} (${notes || 'Transfer internal'})`,
+      paymentMethod: 'Transfer Rekening Perusahaan',
+      status: 'approved',
+      receiptNumber: trfCode,
+      accountId: toAccId,
+      accountName: toAcc?.accountName,
+      isReceiptVerified: true
+    };
+
+    const updatedFin = [transferInTx, transferOutTx, ...finances];
     setFinances(updatedFin);
 
     createActivityLog(
       'finance',
       'transfer',
-      'Mutasi Saldo Kas / Bank',
+      'Mutasi Saldo Antar Rekening Perusahaan',
       `Transfer saldo ${formatRupiah(amount)} dari ${fromAcc?.accountName || fromAccId} ke ${toAcc?.accountName || toAccId} (${notes}).`,
       fromAccId,
       `${fromAcc?.accountName || fromAccId} -> ${toAcc?.accountName || toAccId}`,
@@ -2012,7 +2570,11 @@ export function App() {
 
     persistAll({ finances: updatedFin, accounts: updatedAcc });
     pushToGas('transferBalance', { fromAccountId: fromAccId, toAccountId: toAccId, amount, notes });
-    showToast(`Transfer Rp ${amount.toLocaleString()} dari ${fromAcc?.accountName} ke ${toAcc?.accountName} berhasil!`);
+    if (updatedFromAcc) pushToGas('updateAccount', updatedFromAcc);
+    if (updatedToAcc) pushToGas('updateAccount', updatedToAcc);
+    pushToGas('addFinance', transferOutTx);
+    pushToGas('addFinance', transferInTx);
+    showToast(`Mutasi ${formatRupiah(amount)} dari ${fromAcc?.accountName} ke ${toAcc?.accountName} berhasil disinkronkan!`);
   };
 
   // --- Handlers: Non-Rental Categories (Master Data) ---
@@ -2453,21 +3015,44 @@ export function App() {
   const handleTopUpDepositRecord = (rec: DepositTopUpRecord) => {
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const safeAccounts = asArray<FinancialAccount>(accounts);
-    const updatedTopUps = [rec, ...depositTopUps];
+
+    const resolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: rec.bankAccountId,
+      accountName: rec.bankAccountName,
+      companyId: rec.companyId,
+      companyName: rec.companyName,
+      safeAccounts,
+      safeDeposits
+    });
+
+    const targetAccountId = resolved.matchedAccount?.id || rec.bankAccountId;
+    const targetAccountName = resolved.resolvedAccountName;
+
+    const enrichedRec: DepositTopUpRecord = {
+      ...rec,
+      bankAccountId: targetAccountId || rec.bankAccountId,
+      bankAccountName: targetAccountName
+    };
+    const updatedTopUps = [enrichedRec, ...depositTopUps];
     setDepositTopUps(updatedTopUps);
     saveStoredDepositTopUpHistory(updatedTopUps);
 
     // Update Company Deposit balance
     let updatedCompanyObj: CompanyDeposit | undefined;
     const updatedCompanies = safeDeposits.map(c => {
-      if (c.id === rec.companyId) {
-        const newBal = (c.currentBalance || 0) + rec.amount;
-        const nextComp = {
+      if (c.id === rec.companyId || (rec.companyName && c.companyName.toLowerCase() === rec.companyName.toLowerCase())) {
+        const newBal = (Number(c.currentBalance) || 0) + rec.amount;
+        const nextComp: CompanyDeposit = {
           ...c,
           currentBalance: newBal,
-          totalTopUp: (c.totalTopUp || 0) + rec.amount,
+          totalTopUp: (Number(c.totalTopUp) || 0) + rec.amount,
           lastTopUpDate: rec.date,
-          status: (newBal > (c.minimumBalanceWarning || 0) ? 'active' : c.status) as any
+          status:
+            newBal <= 0
+              ? 'depleted'
+              : newBal <= (c.minimumBalanceWarning || 0)
+              ? 'warning'
+              : 'active'
         };
         updatedCompanyObj = nextComp;
         return nextComp;
@@ -2477,13 +3062,13 @@ export function App() {
     setCompanyDeposits(updatedCompanies);
     saveStoredCompanyDeposits(updatedCompanies);
 
-    // Update Bank Account balance if bankAccountId is provided
+    // Update Rekening Perusahaan balance
     let updatedAccounts = safeAccounts;
     let updatedAccountObj: FinancialAccount | undefined;
-    if (rec.bankAccountId) {
+    if (targetAccountId) {
       updatedAccounts = safeAccounts.map(a => {
-        if (a.id === rec.bankAccountId) {
-          const nextAcc = { ...a, currentBalance: a.currentBalance + rec.amount };
+        if (a.id === targetAccountId) {
+          const nextAcc = { ...a, currentBalance: (Number(a.currentBalance) || 0) + rec.amount };
           updatedAccountObj = nextAcc;
           return nextAcc;
         }
@@ -2492,27 +3077,56 @@ export function App() {
       setAccounts(updatedAccounts);
     }
 
+    // Create centralized income transaction in Buku Kas Operasional (finances)
+    const linkedFinance: OperationalFinance = {
+      id: `FIN-TOPUP-${enrichedRec.id}`,
+      date: enrichedRec.date,
+      vehicleId: 'POOL-GENERAL',
+      nopol: 'KAS REKENING PERUSAHAAN',
+      driverName: updatedCompanyObj?.picName || 'PIC Rekanan',
+      category: 'Top-Up Saldo Deposit Rekanan',
+      type: 'income',
+      incomeSourceType: 'deposit_topup',
+      companyId: updatedCompanyObj?.id || rec.companyId,
+      companyName: updatedCompanyObj?.companyName || rec.companyName,
+      customerOrPayer: updatedCompanyObj?.companyName || rec.companyName,
+      amount: rec.amount,
+      tripCode: enrichedRec.transferProofNumber || enrichedRec.id,
+      description: `${rec.notes || `Top-up saldo deposit operasional ${rec.companyName}`} (No. Bukti: ${rec.transferProofNumber} • Rekening: ${targetAccountName})`,
+      paymentMethod: rec.paymentMethod || 'Transfer Rekening Perusahaan',
+      status: 'approved',
+      receiptNumber: rec.transferProofNumber,
+      accountId: targetAccountId,
+      accountName: targetAccountName,
+      receiptProofUrl: rec.receiptProofUrl,
+      isReceiptVerified: true
+    };
+    const updatedFinances = [linkedFinance, ...asArray<OperationalFinance>(finances).filter(f => f.id !== linkedFinance.id)];
+    setFinances(updatedFinances);
+
     createActivityLog(
       'finance',
       'pay',
-      'Penerimaan Top-Up Deposit Perusahaan',
-      `Penerimaan deposit dana masuk dari ${rec.companyName} sebesar ${formatRupiah(rec.amount)} (No. Bukti Transfer: ${rec.transferProofNumber}).`,
-      rec.id,
+      'Penerimaan Top-Up Deposit Masuk ke Rekening Perusahaan',
+      `Penerimaan deposit dana masuk dari ${rec.companyName} sebesar ${formatRupiah(rec.amount)} masuk ke Rekening Perusahaan ${targetAccountName} (No. Bukti Transfer: ${rec.transferProofNumber}).`,
+      enrichedRec.id,
       rec.companyName,
-      { amount: rec.amount, proofNumber: rec.transferProofNumber, bank: rec.bankAccountName },
+      { amount: rec.amount, proofNumber: rec.transferProofNumber, bank: targetAccountName },
       'success'
     );
 
     persistAll({
       accounts: updatedAccounts,
       companyDeposits: updatedCompanies,
-      depositTopUps: updatedTopUps
+      depositTopUps: updatedTopUps,
+      finances: updatedFinances
     });
-    pushToGas('addDepositTopUp', rec);
+    pushToGas('addDepositTopUp', enrichedRec);
+    pushToGas('addFinance', linkedFinance);
     pushMasterBackupToGas('depositTopUps', updatedTopUps);
     if (updatedCompanyObj) pushToGas('updateCompanyDeposit', updatedCompanyObj);
     if (updatedAccountObj) pushToGas('updateAccount', updatedAccountObj);
-    showToast(`Top-up deposit ${rec.companyName} (${formatRupiah(rec.amount)}) berhasil dicatat!`);
+    showToast(`Top-up deposit ${rec.companyName} (${formatRupiah(rec.amount)}) masuk ke ${targetAccountName} & tersinkron ke Spreadsheet!`);
   };
 
   // --- Handlers: Pengajuan Deposit Masing-Masing Perusahaan ---
@@ -2638,21 +3252,32 @@ export function App() {
     setDepositRequests(updatedRequests);
     saveStoredDepositRequests(updatedRequests);
 
-    // 2. Create Top-Up Record
-    const acc = safeAccounts.find(a => a.id === req.targetAccountId) || safeAccounts[0];
+    // 2. Centrally resolve Rekening Perusahaan & Deposit Perusahaan
+    const resolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: req.targetAccountId,
+      companyId: req.companyId,
+      companyName: req.companyName,
+      safeAccounts,
+      safeDeposits
+    });
+    const acc = resolved.matchedAccount || safeAccounts[0];
+    const targetAccName = resolved.resolvedAccountName;
+    const today = new Date().toISOString().slice(0, 10);
+    const proofNum = transferProofNumber || 'TRF-' + Date.now().toString().slice(-4);
+
     const topUpRecord: DepositTopUpRecord = {
       id: 'TOP-REQ-' + Date.now().toString().slice(-6),
       companyId: req.companyId,
       companyName: req.companyName,
-      date: new Date().toISOString().slice(0, 10),
+      date: today,
       amount: req.amount,
-      transferProofNumber: transferProofNumber || 'TRF-' + Date.now().toString().slice(-4),
+      transferProofNumber: proofNum,
       bankAccountId: acc?.id || '',
-      bankAccountName: acc?.accountName || 'Bank BCA',
-      paymentMethod: paymentMethod || 'Transfer Bank BCA',
+      bankAccountName: targetAccName,
+      paymentMethod: paymentMethod || 'Transfer Rekening Perusahaan',
       receiptProofUrl: receiptProofUrl || req.attachmentUrl,
       notes: `Realisasi pengajuan deposit ${req.requestNumber} - ${req.purpose}`,
-      createdAt: new Date().toISOString().slice(0, 10)
+      createdAt: today
     };
     const updatedTopUps = [topUpRecord, ...depositTopUps];
     setDepositTopUps(updatedTopUps);
@@ -2661,14 +3286,19 @@ export function App() {
     // 3. Credit Company Deposit balance
     let updatedCompanyObj: CompanyDeposit | undefined;
     const updatedCompanies = safeDeposits.map(c => {
-      if (c.id === req.companyId) {
-        const newBal = (c.currentBalance || 0) + req.amount;
-        const nextComp = {
+      if (c.id === req.companyId || (req.companyName && c.companyName.toLowerCase() === req.companyName.toLowerCase())) {
+        const newBal = (Number(c.currentBalance) || 0) + req.amount;
+        const nextComp: CompanyDeposit = {
           ...c,
           currentBalance: newBal,
-          totalTopUp: (c.totalTopUp || 0) + req.amount,
-          lastTopUpDate: new Date().toISOString().slice(0, 10),
-          status: (newBal > (c.minimumBalanceWarning || 0) ? 'active' : c.status) as any
+          totalTopUp: (Number(c.totalTopUp) || 0) + req.amount,
+          lastTopUpDate: today,
+          status:
+            newBal <= 0
+              ? 'depleted'
+              : newBal <= (c.minimumBalanceWarning || 0)
+              ? 'warning'
+              : 'active'
         };
         updatedCompanyObj = nextComp;
         return nextComp;
@@ -2678,13 +3308,13 @@ export function App() {
     setCompanyDeposits(updatedCompanies);
     saveStoredCompanyDeposits(updatedCompanies);
 
-    // 4. Credit Financial Account balance
+    // 4. Credit Rekening Perusahaan balance
     let updatedAccounts = safeAccounts;
     let updatedAccountObj: FinancialAccount | undefined;
     if (acc) {
       updatedAccounts = safeAccounts.map(a => {
         if (a.id === acc.id) {
-          const nextAcc = { ...a, currentBalance: a.currentBalance + req.amount };
+          const nextAcc = { ...a, currentBalance: (Number(a.currentBalance) || 0) + req.amount };
           updatedAccountObj = nextAcc;
           return nextAcc;
         }
@@ -2693,14 +3323,41 @@ export function App() {
       setAccounts(updatedAccounts);
     }
 
+    // 5. Record centralized income transaction in Buku Kas Operasional (finances)
+    const linkedFinance: OperationalFinance = {
+      id: `FIN-REQDEP-${req.id}`,
+      date: today,
+      vehicleId: 'POOL-GENERAL',
+      nopol: 'KAS REKENING PERUSAHAAN',
+      driverName: req.applicantName || 'PIC Rekanan',
+      category: 'Top-Up Saldo Deposit Rekanan',
+      type: 'income',
+      incomeSourceType: 'deposit_topup',
+      companyId: req.companyId,
+      companyName: req.companyName,
+      customerOrPayer: req.companyName,
+      amount: req.amount,
+      tripCode: req.requestNumber,
+      description: `Realisasi Pengajuan Deposit ${req.requestNumber} (${req.companyName}) - ${req.purpose} (Masuk ke Rekening: ${targetAccName})`,
+      paymentMethod: paymentMethod || 'Transfer Rekening Perusahaan',
+      status: 'approved',
+      receiptNumber: proofNum,
+      accountId: acc?.id,
+      accountName: targetAccName,
+      receiptProofUrl: receiptProofUrl || req.attachmentUrl,
+      isReceiptVerified: true
+    };
+    const updatedFinances = [linkedFinance, ...asArray<OperationalFinance>(finances).filter(f => f.id !== linkedFinance.id)];
+    setFinances(updatedFinances);
+
     createActivityLog(
       'finance',
       'pay',
-      'Realisasi Pengajuan Deposit Masuk',
-      `Realisasi transfer dana pengajuan ${req.requestNumber} dari ${req.companyName} sebesar ${formatRupiah(req.amount)} telah masuk ke rekening ${acc?.accountName || 'Kas'} dan menambah saldo deposit.`,
+      'Realisasi Pengajuan Deposit Masuk ke Rekening Perusahaan',
+      `Realisasi transfer dana pengajuan ${req.requestNumber} dari ${req.companyName} sebesar ${formatRupiah(req.amount)} telah masuk ke Rekening Perusahaan ${targetAccName} dan menambah saldo deposit.`,
       req.id,
       req.companyName,
-      { amount: req.amount, proofNumber: transferProofNumber, account: acc?.accountName },
+      { amount: req.amount, proofNumber: proofNum, account: targetAccName },
       'success'
     );
 
@@ -2708,15 +3365,17 @@ export function App() {
       accounts: updatedAccounts,
       companyDeposits: updatedCompanies,
       depositTopUps: updatedTopUps,
-      depositRequests: updatedRequests
+      depositRequests: updatedRequests,
+      finances: updatedFinances
     });
     if (completedReqObj) pushToGas('updateDepositRequest', completedReqObj);
     pushToGas('addDepositTopUp', topUpRecord);
+    pushToGas('addFinance', linkedFinance);
     if (updatedCompanyObj) pushToGas('updateCompanyDeposit', updatedCompanyObj);
     if (updatedAccountObj) pushToGas('updateAccount', updatedAccountObj);
     pushMasterBackupToGas('depositRequests', updatedRequests);
     pushMasterBackupToGas('depositTopUps', updatedTopUps);
-    showToast(`Pengajuan ${req.requestNumber} berhasil direalisasikan! Saldo deposit ${req.companyName} bertambah ${formatRupiah(req.amount)}.`);
+    showToast(`Pengajuan ${req.requestNumber} berhasil direalisasikan ke ${targetAccName}! Saldo deposit ${req.companyName} bertambah ${formatRupiah(req.amount)}.`);
   };
 
   const handleRejectDepositRequest = (id: string, reason: string) => {
@@ -2843,10 +3502,8 @@ export function App() {
 
   // --- Handlers: Trip Sheet (Surat Jalan & Perjalanan) ---
   const handleAddTripSheet = (ts: TripSheet) => {
+    const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
-    const updatedTripSheets = [ts, ...tripSheets];
-    setTripSheets(updatedTripSheets);
-    saveStoredTripSheets(updatedTripSheets);
 
     // Update vehicle odometer if end or start km is higher
     let updatedVehicles = vehicles;
@@ -2861,37 +3518,48 @@ export function App() {
       setVehicles(updatedVehicles);
     }
 
-    // Match Dana Deposit Perusahaan Rekanan
+    // Centrally resolve Rekening Perusahaan & Deposit Perusahaan
     const veh = vehicles.find(v => v.id === ts.vehicleId || v.nopol === ts.nopol);
-    const matchedDeposit =
-      safeDeposits.find(d => (ts.companyId && d.id === ts.companyId) || (ts.pocketAccountId && d.id === ts.pocketAccountId)) ||
-      safeDeposits.find(d => ts.companyName && d.companyName.toLowerCase() === ts.companyName.toLowerCase()) ||
-      safeDeposits.find(d => ts.ownerCompany && d.companyName.toLowerCase() === ts.ownerCompany.toLowerCase()) ||
-      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase()) ||
-      safeDeposits.find(d => ts.clientCompany && d.companyName.toLowerCase() === ts.clientCompany.toLowerCase());
+    const resolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: ts.pocketAccountId,
+      accountName: ts.pocketAccountName,
+      companyId: ts.companyId,
+      companyName: ts.companyName || ts.ownerCompany || ts.clientCompany,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts,
+      safeDeposits
+    });
 
+    const enrichedTripSheet: TripSheet = {
+      ...ts,
+      companyId: resolved.resolvedCompanyId || ts.companyId,
+      companyName: resolved.resolvedCompanyName || ts.companyName,
+      pocketAccountId: resolved.resolvedAccountId || ts.pocketAccountId,
+      pocketAccountName: resolved.resolvedAccountName
+    };
+    const updatedTripSheets = [enrichedTripSheet, ...tripSheets];
+    setTripSheets(updatedTripSheets);
+    saveStoredTripSheets(updatedTripSheets);
+
+    let updatedAccounts = safeAccounts;
     let updatedCompanyDeposits = safeDeposits;
+    let changedAccount: FinancialAccount | undefined;
     let updatedDepObj: CompanyDeposit | undefined;
-    if (matchedDeposit && ts.totalPocketDisbursed > 0 && ts.pocketSettlementStatus !== 'pending') {
-      updatedCompanyDeposits = safeDeposits.map(dep => {
-        if (dep.id === matchedDeposit.id) {
-          const nextBal = (dep.currentBalance || 0) - ts.totalPocketDisbursed;
-          const nextDep: CompanyDeposit = {
-            ...dep,
-            currentBalance: nextBal,
-            totalUsed: (dep.totalUsed || 0) + ts.totalPocketDisbursed,
-            status:
-              nextBal <= 0
-                ? 'depleted'
-                : nextBal <= (dep.minimumBalanceWarning || 0)
-                ? 'warning'
-                : 'active'
-          };
-          updatedDepObj = nextDep;
-          return nextDep;
-        }
-        return dep;
+
+    if (ts.totalPocketDisbursed > 0 && ts.pocketSettlementStatus !== 'pending') {
+      const applied = applyCentralCashFlowDelta({
+        safeAccounts,
+        safeDeposits,
+        account: resolved.matchedAccount,
+        deposit: resolved.matchedDeposit,
+        amountDelta: -ts.totalPocketDisbursed,
+        isUsageAdjustment: true
       });
+      updatedAccounts = applied.updatedAccounts;
+      updatedCompanyDeposits = applied.updatedDeposits;
+      changedAccount = applied.changedAccount;
+      updatedDepObj = applied.changedDeposit;
+      setAccounts(updatedAccounts);
       setCompanyDeposits(updatedCompanyDeposits);
       saveStoredCompanyDeposits(updatedCompanyDeposits);
     }
@@ -2912,17 +3580,17 @@ export function App() {
         receivedBy: ts.driverName,
         category: 'Uang Jalan / Sangu Supir',
         type: 'expense',
-        companyId: matchedDeposit?.id || ts.companyId,
-        companyName: matchedDeposit?.companyName || ts.companyName || ts.ownerCompany,
+        companyId: resolved.resolvedCompanyId,
+        companyName: resolved.resolvedCompanyName,
         amount: ts.totalPocketDisbursed,
         tripCode: ts.tripNumber,
-        description: `Pencairan Uang Saku & Biaya Trip Sheet (${ts.tripNumber} / ${ts.suratJalanNumber}) - Rute: ${ts.originLocation} -> ${ts.destinationLocation}${matchedDeposit ? ` (Deposit: ${matchedDeposit.companyName})` : ''}`,
-        paymentMethod: 'Dana Deposit Perusahaan',
+        description: `Pencairan Uang Saku & Biaya Trip Sheet (${ts.tripNumber} / ${ts.suratJalanNumber}) - Rute: ${ts.originLocation} -> ${ts.destinationLocation} [Rekening: ${resolved.resolvedAccountName}]`,
+        paymentMethod: 'Rekening & Deposit Perusahaan',
         status: 'approved',
         receiptNumber: ts.suratJalanNumber || ts.tripNumber,
         receiptProofUrl: ts.tripProofUrl,
-        accountId: matchedDeposit?.id || ts.pocketAccountId,
-        accountName: matchedDeposit ? `Deposit: ${matchedDeposit.companyName}` : ts.pocketAccountName || 'Dana Deposit Perusahaan'
+        accountId: resolved.resolvedAccountId,
+        accountName: resolved.resolvedAccountName
       };
       updatedFinances = [linkedFinance, ...updatedFinances.filter(f => f.id !== linkedFinance.id)];
       setFinances(updatedFinances);
@@ -2942,7 +3610,7 @@ export function App() {
         receivedBy: ts.driverName,
         vehicleId: ts.vehicleId,
         nopol: ts.nopol,
-        ownerCompany: matchedDeposit?.companyName || ts.companyName || ts.ownerCompany,
+        ownerCompany: resolved.resolvedCompanyName || ts.ownerCompany,
         originLocation: ts.originLocation,
         destinationLocation: ts.destinationLocation,
         driverAllowance: ts.driverPocketMoney || 0,
@@ -2956,12 +3624,12 @@ export function App() {
         actualExpense: ts.actualTripExpense || ts.totalPocketDisbursed,
         remainingBalance: ts.pocketRemainingBalance ?? 0,
         status: ts.pocketSettlementStatus === 'settled' ? 'settled' : 'disbursed',
-        accountId: matchedDeposit?.id || ts.pocketAccountId || '',
-        accountName: matchedDeposit ? `Deposit: ${matchedDeposit.companyName}` : ts.pocketAccountName || 'Dana Deposit Perusahaan',
-        sourceCompanyId: matchedDeposit?.id || ts.companyId,
-        sourceCompanyName: matchedDeposit?.companyName || ts.companyName || ts.ownerCompany,
-        sourceAccountType: 'deposit',
-        paymentMethod: 'Dana Deposit Perusahaan',
+        accountId: resolved.resolvedAccountId || '',
+        accountName: resolved.resolvedAccountName,
+        sourceCompanyId: resolved.resolvedCompanyId,
+        sourceCompanyName: resolved.resolvedCompanyName,
+        sourceAccountType: resolved.matchedDeposit ? 'deposit' : 'bank_or_cash',
+        paymentMethod: 'Rekening & Deposit Perusahaan',
         notes: ts.notes,
         receiptProofUrl: ts.tripProofUrl,
         createdAt: ts.createdAt || new Date().toISOString().slice(0, 10)
@@ -2976,7 +3644,7 @@ export function App() {
       'tripsheet',
       'create',
       'Terbitkan Trip Sheet & Surat Jalan',
-      `Penerbitan ${ts.tripNumber} (${ts.suratJalanNumber}) unit ${ts.nopol} Supir: ${ts.driverName} Rute: ${ts.originLocation} -> ${ts.destinationLocation} (Uang Saku: ${formatRupiah(ts.totalPocketDisbursed)} - Deposit: ${matchedDeposit?.companyName || ts.companyName || '-'}).`,
+      `Penerbitan ${ts.tripNumber} (${ts.suratJalanNumber}) unit ${ts.nopol} Supir: ${ts.driverName} Rute: ${ts.originLocation} -> ${ts.destinationLocation} (Uang Saku: ${formatRupiah(ts.totalPocketDisbursed)} - Rekening: ${resolved.resolvedAccountName}).`,
       ts.id,
       ts.tripNumber,
       {
@@ -2985,7 +3653,8 @@ export function App() {
         origin: ts.originLocation,
         dest: ts.destinationLocation,
         pocketMoney: ts.totalPocketDisbursed,
-        company: matchedDeposit?.companyName
+        company: resolved.resolvedCompanyName,
+        account: resolved.resolvedAccountName
       },
       'success'
     );
@@ -2993,23 +3662,23 @@ export function App() {
     persistAll({
       vehicles: updatedVehicles,
       tripSheets: updatedTripSheets,
+      accounts: updatedAccounts,
       companyDeposits: updatedCompanyDeposits,
       finances: updatedFinances,
       pocketFlows: updatedPocketFlows
     });
-    pushToGas('addTripSheet', ts);
+    pushToGas('addTripSheet', enrichedTripSheet);
     if (updatedDepObj) pushToGas('updateCompanyDeposit', updatedDepObj);
-    showToast(`Trip Sheet ${ts.tripNumber} (${ts.nopol}) diterbitkan! Dana Deposit ${matchedDeposit?.companyName || ''} terpotong & Buku Kas Operasional terupdate.`);
+    if (changedAccount) pushToGas('updateAccount', changedAccount);
+    showToast(`Trip Sheet ${ts.tripNumber} (${ts.nopol}) diterbitkan! Rekening Perusahaan (${resolved.resolvedAccountName}) & Spreadsheet tersinkron.`);
   };
 
   const handleUpdateTripSheet = (ts: TripSheet) => {
     if (!ts?.id) return;
     const targetId = String(ts.id).trim();
+    const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const oldTrip = tripSheets.find(item => String(item.id).trim() === targetId);
-    const updated = tripSheets.map(item => (String(item.id).trim() === targetId ? ts : item));
-    setTripSheets(updated);
-    saveStoredTripSheets(updated);
 
     let updatedVehicles = vehicles;
     const targetKm = ts.endOdometer || ts.startOdometer;
@@ -3025,50 +3694,74 @@ export function App() {
 
     const veh = vehicles.find(v => v.id === ts.vehicleId || v.nopol === ts.nopol);
     const oldVeh = oldTrip ? vehicles.find(v => v.id === oldTrip.vehicleId || v.nopol === oldTrip.nopol) : undefined;
-    const oldDep = oldTrip
-      ? safeDeposits.find(d => (oldTrip.companyId && d.id === oldTrip.companyId) || (oldTrip.pocketAccountId && d.id === oldTrip.pocketAccountId)) ||
-        safeDeposits.find(d => oldTrip.companyName && d.companyName.toLowerCase() === oldTrip.companyName.toLowerCase()) ||
-        safeDeposits.find(d => oldVeh?.ownerCompany && d.companyName.toLowerCase() === oldVeh.ownerCompany.toLowerCase())
-      : undefined;
-    const newDep =
-      safeDeposits.find(d => (ts.companyId && d.id === ts.companyId) || (ts.pocketAccountId && d.id === ts.pocketAccountId)) ||
-      safeDeposits.find(d => ts.companyName && d.companyName.toLowerCase() === ts.companyName.toLowerCase()) ||
-      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
 
-    let updatedCompanyDeposits = safeDeposits;
-    if (oldDep || newDep) {
-      updatedCompanyDeposits = safeDeposits.map(dep => {
-        let bal = dep.currentBalance || 0;
-        let used = dep.totalUsed || 0;
-        let changed = false;
-        if (oldDep && dep.id === oldDep.id && oldTrip && oldTrip.pocketSettlementStatus !== 'pending') {
-          bal += oldTrip.totalPocketDisbursed || 0;
-          used = Math.max(0, used - (oldTrip.totalPocketDisbursed || 0));
-          changed = true;
-        }
-        if (newDep && dep.id === newDep.id && ts.pocketSettlementStatus !== 'pending') {
-          bal -= ts.totalPocketDisbursed || 0;
-          used += ts.totalPocketDisbursed || 0;
-          changed = true;
-        }
-        if (!changed) return dep;
-        const nextDep: CompanyDeposit = {
-          ...dep,
-          currentBalance: bal,
-          totalUsed: used,
-          status:
-            bal <= 0
-              ? 'depleted'
-              : bal <= (dep.minimumBalanceWarning || 0)
-              ? 'warning'
-              : 'active'
-        };
-        pushToGas('updateCompanyDeposit', nextDep);
-        return nextDep;
+    // 1. Revert old Trip Sheet pocket deduction
+    let workingAccounts = safeAccounts;
+    let workingDeposits = safeDeposits;
+    if (oldTrip && (oldTrip.totalPocketDisbursed || 0) > 0 && oldTrip.pocketSettlementStatus !== 'pending') {
+      const oldResolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: oldTrip.pocketAccountId,
+        accountName: oldTrip.pocketAccountName,
+        companyId: oldTrip.companyId,
+        companyName: oldTrip.companyName || oldTrip.ownerCompany || oldTrip.clientCompany,
+        ownerCompany: oldVeh?.ownerCompany,
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits
       });
-      setCompanyDeposits(updatedCompanyDeposits);
-      saveStoredCompanyDeposits(updatedCompanyDeposits);
+      const reverted = applyCentralCashFlowDelta({
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits,
+        account: oldResolved.matchedAccount,
+        deposit: oldResolved.matchedDeposit,
+        amountDelta: oldTrip.totalPocketDisbursed || 0,
+        isUsageAdjustment: true
+      });
+      workingAccounts = reverted.updatedAccounts;
+      workingDeposits = reverted.updatedDeposits;
+      if (reverted.changedAccount) pushToGas('updateAccount', reverted.changedAccount);
+      if (reverted.changedDeposit) pushToGas('updateCompanyDeposit', reverted.changedDeposit);
     }
+
+    // 2. Apply new Trip Sheet pocket deduction
+    const newResolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: ts.pocketAccountId,
+      accountName: ts.pocketAccountName,
+      companyId: ts.companyId,
+      companyName: ts.companyName || ts.ownerCompany || ts.clientCompany,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts: workingAccounts,
+      safeDeposits: workingDeposits
+    });
+
+    if ((ts.totalPocketDisbursed || 0) > 0 && ts.pocketSettlementStatus !== 'pending') {
+      const applied = applyCentralCashFlowDelta({
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits,
+        account: newResolved.matchedAccount,
+        deposit: newResolved.matchedDeposit,
+        amountDelta: -(ts.totalPocketDisbursed || 0),
+        isUsageAdjustment: true
+      });
+      workingAccounts = applied.updatedAccounts;
+      workingDeposits = applied.updatedDeposits;
+      if (applied.changedAccount) pushToGas('updateAccount', applied.changedAccount);
+      if (applied.changedDeposit) pushToGas('updateCompanyDeposit', applied.changedDeposit);
+    }
+
+    setAccounts(workingAccounts);
+    setCompanyDeposits(workingDeposits);
+    saveStoredCompanyDeposits(workingDeposits);
+
+    const enrichedTripSheet: TripSheet = {
+      ...ts,
+      companyId: newResolved.resolvedCompanyId || ts.companyId,
+      companyName: newResolved.resolvedCompanyName || ts.companyName,
+      pocketAccountId: newResolved.resolvedAccountId || ts.pocketAccountId,
+      pocketAccountName: newResolved.resolvedAccountName
+    };
+    const updated = tripSheets.map(item => (String(item.id).trim() === targetId ? enrichedTripSheet : item));
+    setTripSheets(updated);
+    saveStoredTripSheets(updated);
 
     // Update linked finance record in Buku Kas Operasional
     const linkedFinanceId = `FIN-TS-${targetId}`;
@@ -3086,17 +3779,17 @@ export function App() {
         receivedBy: ts.driverName,
         category: 'Uang Jalan / Sangu Supir',
         type: 'expense',
-        companyId: newDep?.id || ts.companyId,
-        companyName: newDep?.companyName || ts.companyName || ts.ownerCompany,
+        companyId: newResolved.resolvedCompanyId,
+        companyName: newResolved.resolvedCompanyName,
         amount: ts.totalPocketDisbursed,
         tripCode: ts.tripNumber,
-        description: `Pencairan Uang Saku & Biaya Trip Sheet (${ts.tripNumber} / ${ts.suratJalanNumber}) - Rute: ${ts.originLocation} -> ${ts.destinationLocation}${newDep ? ` (Deposit: ${newDep.companyName})` : ''}`,
-        paymentMethod: 'Dana Deposit Perusahaan',
+        description: `Pencairan Uang Saku & Biaya Trip Sheet (${ts.tripNumber} / ${ts.suratJalanNumber}) - Rute: ${ts.originLocation} -> ${ts.destinationLocation} [Rekening: ${newResolved.resolvedAccountName}]`,
+        paymentMethod: 'Rekening & Deposit Perusahaan',
         status: 'approved',
         receiptNumber: ts.suratJalanNumber || ts.tripNumber,
         receiptProofUrl: ts.tripProofUrl,
-        accountId: newDep?.id || ts.pocketAccountId,
-        accountName: newDep ? `Deposit: ${newDep.companyName}` : ts.pocketAccountName || 'Dana Deposit Perusahaan'
+        accountId: newResolved.resolvedAccountId,
+        accountName: newResolved.resolvedAccountName
       };
       const exists = updatedFinances.some(f => f.id === linkedFinanceId);
       updatedFinances = exists
@@ -3110,7 +3803,7 @@ export function App() {
       'tripsheet',
       'update',
       'Pembaruan Trip Sheet',
-      `Pembaruan status/rute perjalanan ${ts.tripNumber} (${ts.nopol}) - Status: ${ts.status.toUpperCase()}.`,
+      `Pembaruan status/rute perjalanan ${ts.tripNumber} (${ts.nopol}) pada ${newResolved.resolvedAccountName} - Status: ${ts.status.toUpperCase()}.`,
       ts.id,
       ts.tripNumber,
       { status: ts.status, actualExpense: ts.actualTripExpense },
@@ -3120,48 +3813,52 @@ export function App() {
     persistAll({
       vehicles: updatedVehicles,
       tripSheets: updated,
-      companyDeposits: updatedCompanyDeposits,
+      accounts: workingAccounts,
+      companyDeposits: workingDeposits,
       finances: updatedFinances
     });
-    pushToGas('updateTripSheet', ts);
-    showToast(`Data Trip Sheet ${ts.tripNumber} & Buku Kas Operasional berhasil diperbarui!`);
+    pushToGas('updateTripSheet', enrichedTripSheet);
+    showToast(`Data Trip Sheet ${ts.tripNumber}, Rekening Perusahaan & Buku Kas berhasil diperbarui!`);
   };
 
   const handleDeleteTripSheet = (id: string) => {
     const targetId = String(id || '').trim();
     if (!targetId) return;
+    const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const target = tripSheets.find(t => String(t.id).trim() === targetId);
     const updated = tripSheets.filter(t => String(t.id).trim() !== targetId);
     setTripSheets(updated);
     saveStoredTripSheets(updated);
 
+    let updatedAccounts = safeAccounts;
     let updatedCompanyDeposits = safeDeposits;
     if (target && target.totalPocketDisbursed > 0 && target.pocketSettlementStatus !== 'pending') {
       const veh = vehicles.find(v => v.id === target.vehicleId || v.nopol === target.nopol);
-      const matchedDep =
-        safeDeposits.find(d => (target.companyId && d.id === target.companyId) || (target.pocketAccountId && d.id === target.pocketAccountId)) ||
-        safeDeposits.find(d => target.companyName && d.companyName.toLowerCase() === target.companyName.toLowerCase()) ||
-        safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
-
-      if (matchedDep) {
-        updatedCompanyDeposits = safeDeposits.map(dep => {
-          if (dep.id === matchedDep.id) {
-            const nextBal = (dep.currentBalance || 0) + target.totalPocketDisbursed;
-            const nextDep: CompanyDeposit = {
-              ...dep,
-              currentBalance: nextBal,
-              totalUsed: Math.max(0, (dep.totalUsed || 0) - target.totalPocketDisbursed),
-              status: nextBal <= (dep.minimumBalanceWarning || 0) ? 'warning' : 'active'
-            };
-            pushToGas('updateCompanyDeposit', nextDep);
-            return nextDep;
-          }
-          return dep;
-        });
-        setCompanyDeposits(updatedCompanyDeposits);
-        saveStoredCompanyDeposits(updatedCompanyDeposits);
-      }
+      const resolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: target.pocketAccountId,
+        accountName: target.pocketAccountName,
+        companyId: target.companyId,
+        companyName: target.companyName || target.ownerCompany || target.clientCompany,
+        ownerCompany: veh?.ownerCompany,
+        safeAccounts,
+        safeDeposits
+      });
+      const refunded = applyCentralCashFlowDelta({
+        safeAccounts,
+        safeDeposits,
+        account: resolved.matchedAccount,
+        deposit: resolved.matchedDeposit,
+        amountDelta: target.totalPocketDisbursed,
+        isUsageAdjustment: true
+      });
+      updatedAccounts = refunded.updatedAccounts;
+      updatedCompanyDeposits = refunded.updatedDeposits;
+      setAccounts(updatedAccounts);
+      setCompanyDeposits(updatedCompanyDeposits);
+      saveStoredCompanyDeposits(updatedCompanyDeposits);
+      if (refunded.changedAccount) pushToGas('updateAccount', refunded.changedAccount);
+      if (refunded.changedDeposit) pushToGas('updateCompanyDeposit', refunded.changedDeposit);
     }
 
     const linkedFinanceId = `FIN-TS-${targetId}`;
@@ -3181,7 +3878,7 @@ export function App() {
       'tripsheet',
       'delete',
       'Hapus Trip Sheet',
-      `Penghapusan trip sheet ${target?.tripNumber || targetId} unit ${target?.nopol || '-'} & pengembalian saldo deposit.`,
+      `Penghapusan trip sheet ${target?.tripNumber || targetId} unit ${target?.nopol || '-'} & pengembalian saldo Rekening Perusahaan.`,
       targetId,
       target?.tripNumber || targetId,
       undefined,
@@ -3190,6 +3887,7 @@ export function App() {
 
     persistAll({
       tripSheets: updated,
+      accounts: updatedAccounts,
       companyDeposits: updatedCompanyDeposits,
       finances: updatedFinances,
       pocketFlows: updatedPocketFlows
@@ -3197,44 +3895,54 @@ export function App() {
     pushToGas('deleteTripSheet', { id: targetId });
     pushToGas('deleteFinance', { id: linkedFinanceId });
     pushToGas('deletePocketFlow', { id: linkedPocketId });
-    showToast(`Trip Sheet ${target?.tripNumber || targetId} berhasil dihapus & saldo deposit dikembalikan`, 'info');
+    showToast(`Trip Sheet ${target?.tripNumber || targetId} berhasil dihapus & saldo Rekening Perusahaan dikembalikan`, 'info');
   };
 
   // --- Handlers: Arus Kas Peralatan & Perlengkapan Armada ---
   const handleAddEquipment = (eq: EquipmentCashFlow) => {
     const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
-    const updatedEquipment = [eq, ...equipmentList];
+    const veh = vehicles.find(v => v.id === eq.vehicleId || v.nopol === eq.nopol);
+
+    const resolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: eq.accountId,
+      accountName: eq.accountName,
+      companyName: eq.purchasedByCompany || eq.ownerCompany,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts,
+      safeDeposits
+    });
+
+    const enrichedEq: EquipmentCashFlow = {
+      ...eq,
+      accountId: resolved.resolvedAccountId || eq.accountId,
+      accountName: resolved.resolvedAccountName,
+      purchasedByCompany: resolved.resolvedCompanyName || eq.purchasedByCompany,
+      ownerCompany: resolved.resolvedCompanyName || eq.ownerCompany
+    };
+    const updatedEquipment = [enrichedEq, ...equipmentList];
     setEquipmentList(updatedEquipment);
     saveStoredEquipment(updatedEquipment);
 
-    // Potong saldo rekening jika ada transaksi pembelian
     let updatedAccounts = safeAccounts;
-    if (eq.type === 'expense' && eq.accountId && eq.totalAmount > 0) {
-      updatedAccounts = safeAccounts.map(acc => {
-        if (acc.id === eq.accountId) {
-          return { ...acc, currentBalance: acc.currentBalance - eq.totalAmount };
-        }
-        return acc;
-      });
-      setAccounts(updatedAccounts);
-    }
-
-    // Integrasi dengan master deposit: kurangi saldo deposit perusahaan jika dibeli atas beban perusahaan
     let updatedCompanies = safeDeposits;
-    if (eq.type === 'expense' && eq.purchasedByCompany && eq.totalAmount > 0) {
-      updatedCompanies = safeDeposits.map(c => {
-        if (c.companyName.toLowerCase() === eq.purchasedByCompany?.toLowerCase() || c.id === eq.purchasedByCompany) {
-          const newBal = (c.currentBalance || 0) - eq.totalAmount;
-          return {
-            ...c,
-            currentBalance: newBal,
-            totalUsed: (c.totalUsed || 0) + eq.totalAmount,
-            status: (newBal <= (c.minimumBalanceWarning || 0) ? 'warning' : c.status) as any
-          };
-        }
-        return c;
+    let changedAccount: FinancialAccount | undefined;
+    let changedDeposit: CompanyDeposit | undefined;
+
+    if (eq.type === 'expense' && eq.totalAmount > 0) {
+      const applied = applyCentralCashFlowDelta({
+        safeAccounts,
+        safeDeposits,
+        account: resolved.matchedAccount,
+        deposit: resolved.matchedDeposit,
+        amountDelta: -eq.totalAmount,
+        isUsageAdjustment: true
       });
+      updatedAccounts = applied.updatedAccounts;
+      updatedCompanies = applied.updatedDeposits;
+      changedAccount = applied.changedAccount;
+      changedDeposit = applied.changedDeposit;
+      setAccounts(updatedAccounts);
       setCompanyDeposits(updatedCompanies);
       saveStoredCompanyDeposits(updatedCompanies);
     }
@@ -3254,15 +3962,16 @@ export function App() {
         receivedBy: eq.recipientName,
         category: 'Pembelian Peralatan & Perlengkapan',
         type: 'expense',
-        companyName: eq.purchasedByCompany || eq.ownerCompany,
+        companyId: resolved.resolvedCompanyId,
+        companyName: resolved.resolvedCompanyName,
         amount: eq.totalAmount,
-        description: `Belanja Peralatan [${eq.category}] ${eq.equipmentName} (${eq.quantity} ${eq.unit})${eq.supplierOrStore ? ` - Toko: ${eq.supplierOrStore}` : ''}`,
-        paymentMethod: eq.paymentMethod || 'Cash / Uang Kas',
+        description: `Belanja Peralatan [${eq.category}] ${eq.equipmentName} (${eq.quantity} ${eq.unit})${eq.supplierOrStore ? ` - Toko: ${eq.supplierOrStore}` : ''} [Rekening: ${resolved.resolvedAccountName}]`,
+        paymentMethod: eq.paymentMethod || 'Rekening & Deposit Perusahaan',
         status: 'approved',
         receiptNumber: eq.receiptNumber,
         receiptProofUrl: eq.receiptProofUrl,
-        accountId: eq.accountId,
-        accountName: eq.accountName
+        accountId: resolved.resolvedAccountId,
+        accountName: resolved.resolvedAccountName
       };
       updatedFinances = [linkedFinance, ...updatedFinances.filter(f => f.id !== linkedFinance.id)];
       setFinances(updatedFinances);
@@ -3273,10 +3982,10 @@ export function App() {
       'equipment',
       'create',
       'Belanja Peralatan Armada',
-      `Pembelian ${eq.equipmentName} (${eq.quantity} ${eq.unit}) kategori ${eq.category} (${formatRupiah(eq.totalAmount)}). Bukti nota: ${eq.receiptProofUrl ? 'Ada' : 'Tidak'}.`,
+      `Pembelian ${eq.equipmentName} (${eq.quantity} ${eq.unit}) kategori ${eq.category} (${formatRupiah(eq.totalAmount)}) dari ${resolved.resolvedAccountName}.`,
       eq.id,
       eq.equipmentName,
-      { item: eq.equipmentName, category: eq.category, cost: eq.totalAmount },
+      { item: eq.equipmentName, category: eq.category, cost: eq.totalAmount, account: resolved.resolvedAccountName },
       'success'
     );
 
@@ -3286,31 +3995,139 @@ export function App() {
       equipment: updatedEquipment,
       finances: updatedFinances
     });
-    pushToGas('addEquipmentFlow', eq);
-    showToast(`Peralatan ${eq.equipmentName} (${formatRupiah(eq.totalAmount)}) berhasil dicatat & terintegrasi ke buku kas!`);
+    pushToGas('addEquipmentFlow', enrichedEq);
+    if (changedAccount) pushToGas('updateAccount', changedAccount);
+    if (changedDeposit) pushToGas('updateCompanyDeposit', changedDeposit);
+    showToast(`Peralatan ${eq.equipmentName} (${formatRupiah(eq.totalAmount)}) tercatat pada ${resolved.resolvedAccountName} & tersinkron ke Spreadsheet!`);
   };
 
   const handleUpdateEquipment = (eq: EquipmentCashFlow) => {
     if (!eq?.id) return;
     const targetId = String(eq.id).trim();
-    const updated = equipmentList.map(item => (String(item.id).trim() === targetId ? eq : item));
+    const safeAccounts = asArray<FinancialAccount>(accounts);
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
+    const oldEq = equipmentList.find(item => String(item.id).trim() === targetId);
+    const veh = vehicles.find(v => v.id === eq.vehicleId || v.nopol === eq.nopol);
+    const oldVeh = oldEq ? vehicles.find(v => v.id === oldEq.vehicleId || v.nopol === oldEq.nopol) : undefined;
+
+    let workingAccounts = safeAccounts;
+    let workingDeposits = safeDeposits;
+
+    if (oldEq && oldEq.type === 'expense' && (oldEq.totalAmount || 0) > 0) {
+      const oldResolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: oldEq.accountId,
+        accountName: oldEq.accountName,
+        companyName: oldEq.purchasedByCompany || oldEq.ownerCompany,
+        ownerCompany: oldVeh?.ownerCompany,
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits
+      });
+      const reverted = applyCentralCashFlowDelta({
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits,
+        account: oldResolved.matchedAccount,
+        deposit: oldResolved.matchedDeposit,
+        amountDelta: oldEq.totalAmount || 0,
+        isUsageAdjustment: true
+      });
+      workingAccounts = reverted.updatedAccounts;
+      workingDeposits = reverted.updatedDeposits;
+      if (reverted.changedAccount) pushToGas('updateAccount', reverted.changedAccount);
+      if (reverted.changedDeposit) pushToGas('updateCompanyDeposit', reverted.changedDeposit);
+    }
+
+    const newResolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: eq.accountId,
+      accountName: eq.accountName,
+      companyName: eq.purchasedByCompany || eq.ownerCompany,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts: workingAccounts,
+      safeDeposits: workingDeposits
+    });
+
+    if (eq.type === 'expense' && (eq.totalAmount || 0) > 0) {
+      const applied = applyCentralCashFlowDelta({
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits,
+        account: newResolved.matchedAccount,
+        deposit: newResolved.matchedDeposit,
+        amountDelta: -(eq.totalAmount || 0),
+        isUsageAdjustment: true
+      });
+      workingAccounts = applied.updatedAccounts;
+      workingDeposits = applied.updatedDeposits;
+      if (applied.changedAccount) pushToGas('updateAccount', applied.changedAccount);
+      if (applied.changedDeposit) pushToGas('updateCompanyDeposit', applied.changedDeposit);
+    }
+
+    setAccounts(workingAccounts);
+    setCompanyDeposits(workingDeposits);
+    saveStoredCompanyDeposits(workingDeposits);
+
+    const enrichedEq: EquipmentCashFlow = {
+      ...eq,
+      accountId: newResolved.resolvedAccountId || eq.accountId,
+      accountName: newResolved.resolvedAccountName,
+      purchasedByCompany: newResolved.resolvedCompanyName || eq.purchasedByCompany,
+      ownerCompany: newResolved.resolvedCompanyName || eq.ownerCompany
+    };
+    const updated = equipmentList.map(item => (String(item.id).trim() === targetId ? enrichedEq : item));
     setEquipmentList(updated);
     saveStoredEquipment(updated);
+
+    const linkedFinanceId = `FIN-EQP-${targetId}`;
+    let updatedFinances = asArray<OperationalFinance>(finances);
+    if (eq.type === 'expense' && eq.totalAmount > 0) {
+      const linkedFinance: OperationalFinance = {
+        id: linkedFinanceId,
+        date: eq.date,
+        vehicleId: eq.vehicleId || 'POOL-GENERAL',
+        nopol: eq.nopol || 'INVENTARIS POOL',
+        driverId: eq.recipientDriverId,
+        driverName: eq.recipientName || 'Logistik Peralatan',
+        driverNip: eq.recipientNip,
+        handoverBy: eq.handoverBy,
+        receivedBy: eq.recipientName,
+        category: 'Pembelian Peralatan & Perlengkapan',
+        type: 'expense',
+        companyId: newResolved.resolvedCompanyId,
+        companyName: newResolved.resolvedCompanyName,
+        amount: eq.totalAmount,
+        description: `Belanja Peralatan [${eq.category}] ${eq.equipmentName} (${eq.quantity} ${eq.unit})${eq.supplierOrStore ? ` - Toko: ${eq.supplierOrStore}` : ''} [Rekening: ${newResolved.resolvedAccountName}]`,
+        paymentMethod: eq.paymentMethod || 'Rekening & Deposit Perusahaan',
+        status: 'approved',
+        receiptNumber: eq.receiptNumber,
+        receiptProofUrl: eq.receiptProofUrl,
+        accountId: newResolved.resolvedAccountId,
+        accountName: newResolved.resolvedAccountName
+      };
+      const exists = updatedFinances.some(f => f.id === linkedFinanceId);
+      updatedFinances = exists
+        ? updatedFinances.map(f => (f.id === linkedFinanceId ? linkedFinance : f))
+        : [linkedFinance, ...updatedFinances];
+      setFinances(updatedFinances);
+      pushToGas(exists ? 'updateFinance' : 'addFinance', linkedFinance);
+    }
 
     createActivityLog(
       'equipment',
       'update',
       'Ubah Data Peralatan',
-      `Pembaruan data peralatan/alat kerja ${eq.equipmentName} (${eq.category}).`,
+      `Pembaruan data peralatan/alat kerja ${eq.equipmentName} (${eq.category}) pada ${newResolved.resolvedAccountName}.`,
       eq.id,
       eq.equipmentName,
       undefined,
       'primary'
     );
 
-    persistAll({ equipment: updated });
-    pushToGas('updateEquipmentFlow', eq);
-    showToast(`Data peralatan ${eq.equipmentName} diperbarui!`);
+    persistAll({
+      accounts: workingAccounts,
+      companyDeposits: workingDeposits,
+      equipment: updated,
+      finances: updatedFinances
+    });
+    pushToGas('updateEquipmentFlow', enrichedEq);
+    showToast(`Data peralatan ${eq.equipmentName} & Rekening Perusahaan diperbarui!`);
   };
 
   const handleDeleteEquipment = (id: string) => {
@@ -3323,33 +4140,33 @@ export function App() {
     setEquipmentList(updated);
     saveStoredEquipment(updated);
 
-    // Kembalikan saldo kas jika menghapus transaksi pengeluaran
     let updatedAccounts = safeAccounts;
-    if (target?.type === 'expense' && target.accountId && target.totalAmount > 0) {
-      updatedAccounts = safeAccounts.map(a => {
-        if (a.id === target.accountId) {
-          return { ...a, currentBalance: a.currentBalance + target.totalAmount };
-        }
-        return a;
-      });
-      setAccounts(updatedAccounts);
-    }
-
-    // Kembalikan saldo deposit perusahaan jika ada pembebanan perusahaan
     let updatedCompanies = safeDeposits;
-    if (target?.type === 'expense' && target.purchasedByCompany && target.totalAmount > 0) {
-      updatedCompanies = safeDeposits.map(c => {
-        if (c.companyName.toLowerCase() === target.purchasedByCompany?.toLowerCase() || c.id === target.purchasedByCompany) {
-          return {
-            ...c,
-            currentBalance: (c.currentBalance || 0) + target.totalAmount,
-            totalUsed: Math.max(0, (c.totalUsed || 0) - target.totalAmount)
-          };
-        }
-        return c;
+    if (target?.type === 'expense' && target.totalAmount > 0) {
+      const veh = vehicles.find(v => v.id === target.vehicleId || v.nopol === target.nopol);
+      const resolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: target.accountId,
+        accountName: target.accountName,
+        companyName: target.purchasedByCompany || target.ownerCompany,
+        ownerCompany: veh?.ownerCompany,
+        safeAccounts,
+        safeDeposits
       });
+      const refunded = applyCentralCashFlowDelta({
+        safeAccounts,
+        safeDeposits,
+        account: resolved.matchedAccount,
+        deposit: resolved.matchedDeposit,
+        amountDelta: target.totalAmount,
+        isUsageAdjustment: true
+      });
+      updatedAccounts = refunded.updatedAccounts;
+      updatedCompanies = refunded.updatedDeposits;
+      setAccounts(updatedAccounts);
       setCompanyDeposits(updatedCompanies);
       saveStoredCompanyDeposits(updatedCompanies);
+      if (refunded.changedAccount) pushToGas('updateAccount', refunded.changedAccount);
+      if (refunded.changedDeposit) pushToGas('updateCompanyDeposit', refunded.changedDeposit);
     }
 
     // Hanya hapus 1 transaksi kas yang ber-ID spesifik FIN-EQP-${targetId}
@@ -3363,7 +4180,7 @@ export function App() {
       'equipment',
       'delete',
       'Hapus Belanja Peralatan',
-      `Penghapusan catatan belanja alat ${target?.equipmentName || targetId}.`,
+      `Penghapusan catatan belanja alat ${target?.equipmentName || targetId} & pengembalian saldo Rekening Perusahaan.`,
       targetId,
       target?.equipmentName || targetId,
       undefined,
@@ -3378,87 +4195,54 @@ export function App() {
     });
     pushToGas('deleteEquipmentFlow', { id: targetId });
     pushToGas('deleteFinance', { id: linkedFinanceId });
-    showToast(`Catatan peralatan ${target?.equipmentName || targetId} dihapus & saldo dikembalikan`, 'info');
+    showToast(`Catatan peralatan ${target?.equipmentName || targetId} dihapus & saldo Rekening Perusahaan dikembalikan`, 'info');
   };
 
   // --- Handlers: Arus Kas Saku Driver Untuk Perjalanan ---
   const handleAddPocketFlow = (pf: DriverPocketCashFlow) => {
     const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
-    const updatedFlows = [pf, ...asArray<DriverPocketCashFlow>(pocketFlows)];
+    const veh = vehicles.find(v => v.id === pf.vehicleId || v.nopol === pf.nopol);
+
+    const resolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: pf.accountId,
+      accountName: pf.accountName,
+      companyId: pf.sourceCompanyId,
+      companyName: pf.sourceCompanyName || pf.ownerCompany,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts,
+      safeDeposits
+    });
+
+    const enrichedPf: DriverPocketCashFlow = {
+      ...pf,
+      accountId: resolved.resolvedAccountId || pf.accountId,
+      accountName: resolved.resolvedAccountName,
+      sourceCompanyId: resolved.resolvedCompanyId || pf.sourceCompanyId,
+      sourceCompanyName: resolved.resolvedCompanyName || pf.sourceCompanyName,
+      ownerCompany: resolved.resolvedCompanyName || pf.ownerCompany
+    };
+    const updatedFlows = [enrichedPf, ...asArray<DriverPocketCashFlow>(pocketFlows)];
     setPocketFlows(updatedFlows);
     saveStoredPocketFlows(updatedFlows);
 
-    // Potong saldo rekening operasional atau deposit perusahaan pencairan uang saku
-    let updatedAccounts = safeAccounts;
-    let updatedCompanyDeposits = safeDeposits;
+    const {
+      updatedAccounts,
+      updatedDeposits: updatedCompanyDeposits,
+      changedAccount,
+      changedDeposit
+    } = applyCentralCashFlowDelta({
+      safeAccounts,
+      safeDeposits,
+      account: resolved.matchedAccount,
+      deposit: resolved.matchedDeposit,
+      amountDelta: -(pf.totalGiven || 0),
+      isUsageAdjustment: true
+    });
 
-    const matchedDeposit = safeDeposits.find(
-      (d) => d.id === pf.accountId || pf.accountId === `deposit_${d.id}` || (pf.sourceCompanyId && (d.id === pf.sourceCompanyId || pf.sourceCompanyId === `deposit_${d.id}`))
-    );
-
-    const matchedAccount = safeAccounts.find((a) => a.id === pf.accountId);
-
-    if (matchedDeposit && pf.totalGiven > 0) {
-      updatedCompanyDeposits = safeDeposits.map((dep) => {
-        if (dep.id === matchedDeposit.id) {
-          const nextBal = dep.currentBalance - pf.totalGiven;
-          return {
-            ...dep,
-            currentBalance: nextBal,
-            totalUsed: (dep.totalUsed || 0) + pf.totalGiven,
-            status:
-              nextBal <= 0
-                ? 'depleted'
-                : nextBal <= dep.minimumBalanceWarning
-                ? 'warning'
-                : 'active'
-          };
-        }
-        return dep;
-      });
-      setCompanyDeposits(updatedCompanyDeposits);
-      saveStoredCompanyDeposits(updatedCompanyDeposits);
-    } else if (matchedAccount && pf.totalGiven > 0) {
-      // Potong saldo rekening keuangan
-      updatedAccounts = safeAccounts.map((acc) => {
-        if (acc.id === matchedAccount.id) {
-          return { ...acc, currentBalance: acc.currentBalance - pf.totalGiven };
-        }
-        return acc;
-      });
-      setAccounts(updatedAccounts);
-
-      // Sinkronkan juga ke master deposit perusahaan jika rekening terkait perusahaan deposit
-      const linkedDeposit = safeDeposits.find(
-        (d) =>
-          (matchedAccount.companyId && d.id === matchedAccount.companyId) ||
-          (matchedAccount.companyName && d.companyName.toLowerCase() === matchedAccount.companyName.toLowerCase()) ||
-          (pf.sourceCompanyName && d.companyName.toLowerCase() === pf.sourceCompanyName.toLowerCase())
-      );
-
-      if (linkedDeposit) {
-        updatedCompanyDeposits = safeDeposits.map((dep) => {
-          if (dep.id === linkedDeposit.id) {
-            const nextBal = dep.currentBalance - pf.totalGiven;
-            return {
-              ...dep,
-              currentBalance: nextBal,
-              totalUsed: (dep.totalUsed || 0) + pf.totalGiven,
-              status:
-                nextBal <= 0
-                  ? 'depleted'
-                  : nextBal <= dep.minimumBalanceWarning
-                  ? 'warning'
-                  : 'active'
-            };
-          }
-          return dep;
-        });
-        setCompanyDeposits(updatedCompanyDeposits);
-        saveStoredCompanyDeposits(updatedCompanyDeposits);
-      }
-    }
+    setAccounts(updatedAccounts);
+    setCompanyDeposits(updatedCompanyDeposits);
+    saveStoredCompanyDeposits(updatedCompanyDeposits);
 
     // Integrasi otomatis ke Buku Kas Operasional & Trip Sheet
     let updatedFinances = asArray<OperationalFinance>(finances);
@@ -3475,17 +4259,17 @@ export function App() {
         receivedBy: pf.receivedBy || pf.driverName,
         category: 'Uang Jalan & Saku Supir',
         type: 'expense',
-        companyId: pf.sourceCompanyId,
-        companyName: pf.sourceCompanyName || pf.ownerCompany,
+        companyId: resolved.resolvedCompanyId,
+        companyName: resolved.resolvedCompanyName,
         amount: pf.totalGiven,
         tripCode: pf.tripCode,
-        description: `Pencairan Saku Driver (${pf.tripCode}) - Rute: ${pf.originLocation} -> ${pf.destinationLocation}`,
-        paymentMethod: pf.paymentMethod || 'Cash / Uang Kas',
+        description: `Pencairan Saku Driver (${pf.tripCode}) - Rute: ${pf.originLocation} -> ${pf.destinationLocation} [Rekening: ${resolved.resolvedAccountName}]`,
+        paymentMethod: pf.paymentMethod || 'Rekening & Deposit Perusahaan',
         status: 'approved',
         receiptNumber: pf.tripCode,
         receiptProofUrl: pf.receiptProofUrl,
-        accountId: pf.accountId,
-        accountName: pf.accountName
+        accountId: resolved.resolvedAccountId,
+        accountName: resolved.resolvedAccountName
       };
       updatedFinances = [linkedFinance, ...updatedFinances.filter(f => f.id !== linkedFinance.id)];
       setFinances(updatedFinances);
@@ -3510,10 +4294,10 @@ export function App() {
       'pocket_money',
       'create',
       'Pencairan Uang Saku Driver',
-      `Pencairan uang saku perjalanan ${pf.tripCode} supir ${pf.driverName} (${pf.nopol}) sebesar ${formatRupiah(pf.totalGiven)} sumber kas [${pf.sourceCompanyName || pf.ownerCompany || 'Fleet'}] ${pf.accountName}.`,
+      `Pencairan uang saku perjalanan ${pf.tripCode} supir ${pf.driverName} (${pf.nopol}) sebesar ${formatRupiah(pf.totalGiven)} dari Rekening Perusahaan ${resolved.resolvedAccountName}.`,
       pf.id,
       pf.tripCode,
-      { driver: pf.driverName, nopol: pf.nopol, amount: pf.totalGiven, company: pf.sourceCompanyName || pf.ownerCompany },
+      { driver: pf.driverName, nopol: pf.nopol, amount: pf.totalGiven, company: resolved.resolvedCompanyName, account: resolved.resolvedAccountName },
       'success'
     );
 
@@ -3524,31 +4308,143 @@ export function App() {
       finances: updatedFinances,
       tripSheets: updatedTripSheets
     });
-    pushToGas('addPocketFlow', pf);
-    showToast(`Uang saku ${pf.driverName} (${formatRupiah(pf.totalGiven)}) berhasil dicairkan & terintegrasi ke Buku Kas!`);
+    pushToGas('addPocketFlow', enrichedPf);
+    if (changedAccount) pushToGas('updateAccount', changedAccount);
+    if (changedDeposit) pushToGas('updateCompanyDeposit', changedDeposit);
+    showToast(`Uang saku ${pf.driverName} (${formatRupiah(pf.totalGiven)}) dicairkan dari ${resolved.resolvedAccountName} & tersinkron ke Spreadsheet!`);
   };
 
   const handleUpdatePocketFlow = (pf: DriverPocketCashFlow) => {
     if (!pf?.id) return;
     const targetId = String(pf.id).trim();
-    const updated = asArray<DriverPocketCashFlow>(pocketFlows).map(item => (String(item.id).trim() === targetId ? pf : item));
+    const safeAccounts = asArray<FinancialAccount>(accounts);
+    const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
+    const oldPf = asArray<DriverPocketCashFlow>(pocketFlows).find(item => String(item.id).trim() === targetId);
+    const veh = vehicles.find(v => v.id === pf.vehicleId || v.nopol === pf.nopol);
+    const oldVeh = oldPf ? vehicles.find(v => v.id === oldPf.vehicleId || v.nopol === oldPf.nopol) : undefined;
+
+    let workingAccounts = safeAccounts;
+    let workingDeposits = safeDeposits;
+
+    if (oldPf && (oldPf.totalGiven || 0) > 0) {
+      const oldResolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: oldPf.accountId,
+        accountName: oldPf.accountName,
+        companyId: oldPf.sourceCompanyId,
+        companyName: oldPf.sourceCompanyName || oldPf.ownerCompany,
+        ownerCompany: oldVeh?.ownerCompany,
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits
+      });
+      const reverted = applyCentralCashFlowDelta({
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits,
+        account: oldResolved.matchedAccount,
+        deposit: oldResolved.matchedDeposit,
+        amountDelta: oldPf.totalGiven || 0,
+        isUsageAdjustment: true
+      });
+      workingAccounts = reverted.updatedAccounts;
+      workingDeposits = reverted.updatedDeposits;
+      if (reverted.changedAccount) pushToGas('updateAccount', reverted.changedAccount);
+      if (reverted.changedDeposit) pushToGas('updateCompanyDeposit', reverted.changedDeposit);
+    }
+
+    const newResolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: pf.accountId,
+      accountName: pf.accountName,
+      companyId: pf.sourceCompanyId,
+      companyName: pf.sourceCompanyName || pf.ownerCompany,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts: workingAccounts,
+      safeDeposits: workingDeposits
+    });
+
+    if ((pf.totalGiven || 0) > 0) {
+      const applied = applyCentralCashFlowDelta({
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits,
+        account: newResolved.matchedAccount,
+        deposit: newResolved.matchedDeposit,
+        amountDelta: -(pf.totalGiven || 0),
+        isUsageAdjustment: true
+      });
+      workingAccounts = applied.updatedAccounts;
+      workingDeposits = applied.updatedDeposits;
+      if (applied.changedAccount) pushToGas('updateAccount', applied.changedAccount);
+      if (applied.changedDeposit) pushToGas('updateCompanyDeposit', applied.changedDeposit);
+    }
+
+    setAccounts(workingAccounts);
+    setCompanyDeposits(workingDeposits);
+    saveStoredCompanyDeposits(workingDeposits);
+
+    const enrichedPf: DriverPocketCashFlow = {
+      ...pf,
+      accountId: newResolved.resolvedAccountId || pf.accountId,
+      accountName: newResolved.resolvedAccountName,
+      sourceCompanyId: newResolved.resolvedCompanyId || pf.sourceCompanyId,
+      sourceCompanyName: newResolved.resolvedCompanyName || pf.sourceCompanyName,
+      ownerCompany: newResolved.resolvedCompanyName || pf.ownerCompany
+    };
+    const updated = asArray<DriverPocketCashFlow>(pocketFlows).map(item => (String(item.id).trim() === targetId ? enrichedPf : item));
     setPocketFlows(updated);
     saveStoredPocketFlows(updated);
+
+    const linkedFinanceId = `FIN-SAKU-${targetId}`;
+    let updatedFinances = asArray<OperationalFinance>(finances);
+    if (pf.totalGiven > 0) {
+      const linkedFinance: OperationalFinance = {
+        id: linkedFinanceId,
+        date: pf.date,
+        vehicleId: pf.vehicleId,
+        nopol: pf.nopol,
+        driverId: pf.driverId,
+        driverName: pf.driverName,
+        driverNip: pf.driverNip,
+        handoverBy: pf.disbursedBy,
+        receivedBy: pf.receivedBy || pf.driverName,
+        category: 'Uang Jalan & Saku Supir',
+        type: 'expense',
+        companyId: newResolved.resolvedCompanyId,
+        companyName: newResolved.resolvedCompanyName,
+        amount: pf.totalGiven,
+        tripCode: pf.tripCode,
+        description: `Pencairan Saku Driver (${pf.tripCode}) - Rute: ${pf.originLocation} -> ${pf.destinationLocation} [Rekening: ${newResolved.resolvedAccountName}]`,
+        paymentMethod: pf.paymentMethod || 'Rekening & Deposit Perusahaan',
+        status: 'approved',
+        receiptNumber: pf.tripCode,
+        receiptProofUrl: pf.receiptProofUrl,
+        accountId: newResolved.resolvedAccountId,
+        accountName: newResolved.resolvedAccountName
+      };
+      const exists = updatedFinances.some(f => f.id === linkedFinanceId);
+      updatedFinances = exists
+        ? updatedFinances.map(f => (f.id === linkedFinanceId ? linkedFinance : f))
+        : [linkedFinance, ...updatedFinances];
+      setFinances(updatedFinances);
+      pushToGas(exists ? 'updateFinance' : 'addFinance', linkedFinance);
+    }
 
     createActivityLog(
       'pocket_money',
       'update',
       'Rekonsiliasi / Ubah Uang Saku',
-      `Penyelesaian / update uang saku ${pf.tripCode} supir ${pf.driverName} - Status: ${pf.status.toUpperCase()}.`,
+      `Penyelesaian / update uang saku ${pf.tripCode} supir ${pf.driverName} pada ${newResolved.resolvedAccountName} - Status: ${pf.status.toUpperCase()}.`,
       pf.id,
       pf.tripCode,
       { status: pf.status, real: pf.actualExpense, balance: pf.remainingBalance },
       'primary'
     );
 
-    persistAll({ pocketFlows: updated });
-    pushToGas('updatePocketFlow', pf);
-    showToast(`Data uang saku ${pf.tripCode} berhasil diperbarui!`);
+    persistAll({
+      accounts: workingAccounts,
+      companyDeposits: workingDeposits,
+      pocketFlows: updated,
+      finances: updatedFinances
+    });
+    pushToGas('updatePocketFlow', enrichedPf);
+    showToast(`Data uang saku ${pf.tripCode} & Rekening Perusahaan berhasil diperbarui!`);
   };
 
   const handleDeletePocketFlow = (id: string) => {
@@ -3562,64 +4458,34 @@ export function App() {
     setPocketFlows(updated);
     saveStoredPocketFlows(updated);
 
-    // Kembalikan saldo kas & deposit perusahaan jika ada pembatalan uang saku
     let updatedAccounts = safeAccounts;
     let updatedCompanyDeposits = safeDeposits;
-
     if (target && target.totalGiven > 0) {
-      const matchedDeposit = safeDeposits.find(
-        (d) => d.id === target.accountId || target.accountId === `deposit_${d.id}` || (target.sourceCompanyId && (d.id === target.sourceCompanyId || target.sourceCompanyId === `deposit_${d.id}`))
-      );
-      const matchedAccount = safeAccounts.find((a) => a.id === target.accountId);
-
-      if (matchedDeposit) {
-        updatedCompanyDeposits = safeDeposits.map((dep) => {
-          if (dep.id === matchedDeposit.id) {
-            const nextBal = dep.currentBalance + target.totalGiven;
-            return {
-              ...dep,
-              currentBalance: nextBal,
-              totalUsed: Math.max(0, (dep.totalUsed || 0) - target.totalGiven),
-              status: nextBal <= dep.minimumBalanceWarning ? 'warning' : 'active'
-            };
-          }
-          return dep;
-        });
-        setCompanyDeposits(updatedCompanyDeposits);
-        saveStoredCompanyDeposits(updatedCompanyDeposits);
-      } else if (matchedAccount) {
-        updatedAccounts = safeAccounts.map((acc) => {
-          if (acc.id === matchedAccount.id) {
-            return { ...acc, currentBalance: acc.currentBalance + target.totalGiven };
-          }
-          return acc;
-        });
-        setAccounts(updatedAccounts);
-
-        const linkedDeposit = safeDeposits.find(
-          (d) =>
-            (matchedAccount.companyId && d.id === matchedAccount.companyId) ||
-            (matchedAccount.companyName && d.companyName.toLowerCase() === matchedAccount.companyName.toLowerCase()) ||
-            (target.sourceCompanyName && d.companyName.toLowerCase() === target.sourceCompanyName.toLowerCase())
-        );
-
-        if (linkedDeposit) {
-          updatedCompanyDeposits = safeDeposits.map((dep) => {
-            if (dep.id === linkedDeposit.id) {
-              const nextBal = dep.currentBalance + target.totalGiven;
-              return {
-                ...dep,
-                currentBalance: nextBal,
-                totalUsed: Math.max(0, (dep.totalUsed || 0) - target.totalGiven),
-                status: nextBal <= dep.minimumBalanceWarning ? 'warning' : 'active'
-              };
-            }
-            return dep;
-          });
-          setCompanyDeposits(updatedCompanyDeposits);
-          saveStoredCompanyDeposits(updatedCompanyDeposits);
-        }
-      }
+      const veh = vehicles.find(v => v.id === target.vehicleId || v.nopol === target.nopol);
+      const resolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: target.accountId,
+        accountName: target.accountName,
+        companyId: target.sourceCompanyId,
+        companyName: target.sourceCompanyName || target.ownerCompany,
+        ownerCompany: veh?.ownerCompany,
+        safeAccounts,
+        safeDeposits
+      });
+      const refunded = applyCentralCashFlowDelta({
+        safeAccounts,
+        safeDeposits,
+        account: resolved.matchedAccount,
+        deposit: resolved.matchedDeposit,
+        amountDelta: target.totalGiven,
+        isUsageAdjustment: true
+      });
+      updatedAccounts = refunded.updatedAccounts;
+      updatedCompanyDeposits = refunded.updatedDeposits;
+      setAccounts(updatedAccounts);
+      setCompanyDeposits(updatedCompanyDeposits);
+      saveStoredCompanyDeposits(updatedCompanyDeposits);
+      if (refunded.changedAccount) pushToGas('updateAccount', refunded.changedAccount);
+      if (refunded.changedDeposit) pushToGas('updateCompanyDeposit', refunded.changedDeposit);
     }
 
     // Hanya hapus 1 transaksi kas yang ber-ID spesifik FIN-SAKU-${targetId}
@@ -3633,7 +4499,7 @@ export function App() {
       'pocket_money',
       'delete',
       'Hapus Uang Saku Driver',
-      `Penghapusan catatan uang saku ${target?.tripCode || targetId} supir ${target?.driverName || '-'}.`,
+      `Penghapusan catatan uang saku ${target?.tripCode || targetId} supir ${target?.driverName || '-'} & pengembalian saldo Rekening Perusahaan.`,
       targetId,
       target?.tripCode || targetId,
       undefined,
@@ -3648,15 +4514,13 @@ export function App() {
     });
     pushToGas('deletePocketFlow', { id: targetId });
     pushToGas('deleteFinance', { id: linkedFinanceId });
-    showToast(`Catatan uang saku ${target?.tripCode || targetId} dihapus & saldo dikembalikan.`, 'info');
+    showToast(`Catatan uang saku ${target?.tripCode || targetId} dihapus & saldo Rekening Perusahaan dikembalikan.`, 'info');
   };
 
   // --- Handlers: Maintenance ---
   const handleAddMaintenance = (m: MaintenanceRecord) => {
     const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
-    const updatedMaint = [m, ...maintenance];
-    setMaintenance(updatedMaint);
 
     const updatedVehicles = vehicles.map(v => {
       if (v.id === m.vehicleId || v.nopol === m.nopol) {
@@ -3671,53 +4535,45 @@ export function App() {
     });
     setVehicles(updatedVehicles);
 
-    // Match Dana Deposit Perusahaan Rekanan
+    // Centrally resolve Rekening Perusahaan & Deposit Perusahaan
     const veh = vehicles.find(v => v.id === m.vehicleId || v.nopol === m.nopol);
-    const matchedDeposit =
-      safeDeposits.find(d => (m.companyId && d.id === m.companyId) || (m.accountId && d.id === m.accountId)) ||
-      safeDeposits.find(d => m.companyName && d.companyName.toLowerCase() === m.companyName.toLowerCase()) ||
-      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
+    const resolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: m.accountId,
+      accountName: m.accountName,
+      companyId: m.companyId,
+      companyName: m.companyName,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts,
+      safeDeposits
+    });
 
-    let updatedCompanyDeposits = safeDeposits;
-    let updatedDepObj: CompanyDeposit | undefined;
-    if (matchedDeposit && m.totalCost > 0) {
-      updatedCompanyDeposits = safeDeposits.map(dep => {
-        if (dep.id === matchedDeposit.id) {
-          const nextBal = (dep.currentBalance || 0) - m.totalCost;
-          const nextDep: CompanyDeposit = {
-            ...dep,
-            currentBalance: nextBal,
-            totalUsed: (dep.totalUsed || 0) + m.totalCost,
-            status:
-              nextBal <= 0
-                ? 'depleted'
-                : nextBal <= (dep.minimumBalanceWarning || 0)
-                ? 'warning'
-                : 'active'
-          };
-          updatedDepObj = nextDep;
-          return nextDep;
-        }
-        return dep;
-      });
-      setCompanyDeposits(updatedCompanyDeposits);
-      saveStoredCompanyDeposits(updatedCompanyDeposits);
-    }
+    const enrichedMaint: MaintenanceRecord = {
+      ...m,
+      companyId: resolved.resolvedCompanyId || m.companyId,
+      companyName: resolved.resolvedCompanyName || m.companyName,
+      accountId: resolved.resolvedAccountId || m.accountId,
+      accountName: resolved.resolvedAccountName
+    };
+    const updatedMaint = [enrichedMaint, ...maintenance];
+    setMaintenance(updatedMaint);
 
-    let updatedAccounts = safeAccounts;
-    let selectedAccountName = matchedDeposit
-      ? `Deposit: ${matchedDeposit.companyName}`
-      : 'Kas Utama Bengkel';
-    if (m.accountId && !matchedDeposit) {
-      updatedAccounts = safeAccounts.map(a => {
-        if (a.id === m.accountId) {
-          selectedAccountName = a.accountName;
-          return { ...a, currentBalance: a.currentBalance - m.totalCost };
-        }
-        return a;
-      });
-      setAccounts(updatedAccounts);
-    }
+    const {
+      updatedAccounts,
+      updatedDeposits: updatedCompanyDeposits,
+      changedAccount,
+      changedDeposit: updatedDepObj
+    } = applyCentralCashFlowDelta({
+      safeAccounts,
+      safeDeposits,
+      account: resolved.matchedAccount,
+      deposit: resolved.matchedDeposit,
+      amountDelta: -(m.totalCost || 0),
+      isUsageAdjustment: true
+    });
+
+    setAccounts(updatedAccounts);
+    setCompanyDeposits(updatedCompanyDeposits);
+    saveStoredCompanyDeposits(updatedCompanyDeposits);
 
     // Automatically synchronize service history to Buku Kas Operasional
     let nextFinances = asArray<OperationalFinance>(finances);
@@ -3733,16 +4589,16 @@ export function App() {
         driverName: m.driverName || 'Mekanik Bengkel',
         category: 'Biaya Perawatan & Sparepart',
         type: 'expense',
-        companyId: matchedDeposit?.id || m.companyId,
-        companyName: matchedDeposit?.companyName || m.companyName || veh?.ownerCompany,
+        companyId: resolved.resolvedCompanyId,
+        companyName: resolved.resolvedCompanyName,
         amount: m.totalCost,
-        description: `SPK Servis Bengkel ${m.nopol} (${m.workOrderNumber}) - ${m.serviceType}: ${m.workshopName}${matchedDeposit ? ` (Deposit: ${matchedDeposit.companyName})` : ''}`,
-        paymentMethod: matchedDeposit ? 'Dana Deposit Perusahaan' : m.accountId ? 'Transfer' : 'Cash / Uang Kas',
+        description: `SPK Servis Bengkel ${m.nopol} (${m.workOrderNumber}) - ${m.serviceType}: ${m.workshopName} [Rekening: ${resolved.resolvedAccountName}]`,
+        paymentMethod: 'Rekening & Deposit Perusahaan',
         status: 'approved',
         receiptNumber: m.workOrderNumber,
         receiptProofUrl: m.receiptProofUrl,
-        accountId: matchedDeposit?.id || m.accountId,
-        accountName: m.accountName || selectedAccountName
+        accountId: resolved.resolvedAccountId,
+        accountName: resolved.resolvedAccountName
       };
       createdFinance = newFinance;
       nextFinances = [newFinance, ...nextFinances.filter(f => f.id !== newFinance.id)];
@@ -3753,10 +4609,10 @@ export function App() {
       'maintenance',
       'create',
       'SPK Servis Bengkel Baru',
-      `Penerbitan SPK servis ${m.serviceType} unit ${m.nopol} di ${m.workshopName} (${formatRupiah(m.totalCost)})${matchedDeposit ? ` - Potong Deposit: ${matchedDeposit.companyName}` : ''}.`,
+      `Penerbitan SPK servis ${m.serviceType} unit ${m.nopol} di ${m.workshopName} (${formatRupiah(m.totalCost)}) - Rekening: ${resolved.resolvedAccountName}.`,
       m.id,
       m.nopol,
-      { workshop: m.workshopName, totalCost: m.totalCost, status: m.status, company: matchedDeposit?.companyName },
+      { workshop: m.workshopName, totalCost: m.totalCost, status: m.status, company: resolved.resolvedCompanyName, account: resolved.resolvedAccountName },
       'success'
     );
 
@@ -3767,66 +4623,87 @@ export function App() {
       accounts: updatedAccounts,
       companyDeposits: updatedCompanyDeposits
     });
-    pushToGas('addMaintenance', m);
+    pushToGas('addMaintenance', enrichedMaint);
     if (createdFinance) pushToGas('addFinance', createdFinance);
     if (updatedDepObj) pushToGas('updateCompanyDeposit', updatedDepObj);
-    showToast(`SPK Perawatan ${m.nopol} (${formatRupiah(m.totalCost)}) tersimpan, Dana Deposit ${matchedDeposit?.companyName || ''} terpotong & Buku Kas Operasional terupdate!`);
+    if (changedAccount) pushToGas('updateAccount', changedAccount);
+    showToast(`SPK Perawatan ${m.nopol} (${formatRupiah(m.totalCost)}) tersimpan, Rekening Perusahaan (${resolved.resolvedAccountName}) & Spreadsheet tersinkron!`);
   };
 
   const handleUpdateMaintenance = (m: MaintenanceRecord) => {
     if (!m?.id) return;
     const targetId = String(m.id).trim();
+    const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const oldMaint = maintenance.find(item => String(item.id).trim() === targetId);
-    const updated = maintenance.map(item => (String(item.id).trim() === targetId ? m : item));
-    setMaintenance(updated);
-
     const veh = vehicles.find(v => v.id === m.vehicleId || v.nopol === m.nopol);
     const oldVeh = oldMaint ? vehicles.find(v => v.id === oldMaint.vehicleId || v.nopol === oldMaint.nopol) : undefined;
-    const oldDep = oldMaint
-      ? safeDeposits.find(d => (oldMaint.companyId && d.id === oldMaint.companyId) || (oldMaint.accountId && d.id === oldMaint.accountId)) ||
-        safeDeposits.find(d => oldMaint.companyName && d.companyName.toLowerCase() === oldMaint.companyName.toLowerCase()) ||
-        safeDeposits.find(d => oldVeh?.ownerCompany && d.companyName.toLowerCase() === oldVeh.ownerCompany.toLowerCase())
-      : undefined;
-    const newDep =
-      safeDeposits.find(d => (m.companyId && d.id === m.companyId) || (m.accountId && d.id === m.accountId)) ||
-      safeDeposits.find(d => m.companyName && d.companyName.toLowerCase() === m.companyName.toLowerCase()) ||
-      safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
 
-    let updatedCompanyDeposits = safeDeposits;
-    if (oldDep || newDep) {
-      updatedCompanyDeposits = safeDeposits.map(dep => {
-        let bal = dep.currentBalance || 0;
-        let used = dep.totalUsed || 0;
-        let changed = false;
-        if (oldDep && dep.id === oldDep.id && oldMaint) {
-          bal += oldMaint.totalCost || 0;
-          used = Math.max(0, used - (oldMaint.totalCost || 0));
-          changed = true;
-        }
-        if (newDep && dep.id === newDep.id) {
-          bal -= m.totalCost || 0;
-          used += m.totalCost || 0;
-          changed = true;
-        }
-        if (!changed) return dep;
-        const nextDep: CompanyDeposit = {
-          ...dep,
-          currentBalance: bal,
-          totalUsed: used,
-          status:
-            bal <= 0
-              ? 'depleted'
-              : bal <= (dep.minimumBalanceWarning || 0)
-              ? 'warning'
-              : 'active'
-        };
-        pushToGas('updateCompanyDeposit', nextDep);
-        return nextDep;
+    let workingAccounts = safeAccounts;
+    let workingDeposits = safeDeposits;
+
+    if (oldMaint && (oldMaint.totalCost || 0) > 0) {
+      const oldResolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: oldMaint.accountId,
+        accountName: oldMaint.accountName,
+        companyId: oldMaint.companyId,
+        companyName: oldMaint.companyName,
+        ownerCompany: oldVeh?.ownerCompany,
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits
       });
-      setCompanyDeposits(updatedCompanyDeposits);
-      saveStoredCompanyDeposits(updatedCompanyDeposits);
+      const reverted = applyCentralCashFlowDelta({
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits,
+        account: oldResolved.matchedAccount,
+        deposit: oldResolved.matchedDeposit,
+        amountDelta: oldMaint.totalCost || 0,
+        isUsageAdjustment: true
+      });
+      workingAccounts = reverted.updatedAccounts;
+      workingDeposits = reverted.updatedDeposits;
+      if (reverted.changedAccount) pushToGas('updateAccount', reverted.changedAccount);
+      if (reverted.changedDeposit) pushToGas('updateCompanyDeposit', reverted.changedDeposit);
     }
+
+    const newResolved = resolveCentralCompanyAccountAndDeposit({
+      accountId: m.accountId,
+      accountName: m.accountName,
+      companyId: m.companyId,
+      companyName: m.companyName,
+      ownerCompany: veh?.ownerCompany,
+      safeAccounts: workingAccounts,
+      safeDeposits: workingDeposits
+    });
+
+    if ((m.totalCost || 0) > 0) {
+      const applied = applyCentralCashFlowDelta({
+        safeAccounts: workingAccounts,
+        safeDeposits: workingDeposits,
+        account: newResolved.matchedAccount,
+        deposit: newResolved.matchedDeposit,
+        amountDelta: -(m.totalCost || 0),
+        isUsageAdjustment: true
+      });
+      workingAccounts = applied.updatedAccounts;
+      workingDeposits = applied.updatedDeposits;
+      if (applied.changedAccount) pushToGas('updateAccount', applied.changedAccount);
+      if (applied.changedDeposit) pushToGas('updateCompanyDeposit', applied.changedDeposit);
+    }
+
+    setAccounts(workingAccounts);
+    setCompanyDeposits(workingDeposits);
+    saveStoredCompanyDeposits(workingDeposits);
+
+    const enrichedMaint: MaintenanceRecord = {
+      ...m,
+      companyId: newResolved.resolvedCompanyId || m.companyId,
+      companyName: newResolved.resolvedCompanyName || m.companyName,
+      accountId: newResolved.resolvedAccountId || m.accountId,
+      accountName: newResolved.resolvedAccountName
+    };
+    const updated = maintenance.map(item => (String(item.id).trim() === targetId ? enrichedMaint : item));
+    setMaintenance(updated);
 
     const linkedFinanceId = `FIN-SRV-${targetId}`;
     let updatedFinances = asArray<OperationalFinance>(finances);
@@ -3841,16 +4718,16 @@ export function App() {
         driverName: m.driverName || 'Mekanik Bengkel',
         category: 'Biaya Perawatan & Sparepart',
         type: 'expense',
-        companyId: newDep?.id || m.companyId,
-        companyName: newDep?.companyName || m.companyName || veh?.ownerCompany,
+        companyId: newResolved.resolvedCompanyId,
+        companyName: newResolved.resolvedCompanyName,
         amount: m.totalCost,
-        description: `SPK Servis Bengkel ${m.nopol} (${m.workOrderNumber}) - ${m.serviceType}: ${m.workshopName}${newDep ? ` (Deposit: ${newDep.companyName})` : ''}`,
-        paymentMethod: 'Dana Deposit Perusahaan',
+        description: `SPK Servis Bengkel ${m.nopol} (${m.workOrderNumber}) - ${m.serviceType}: ${m.workshopName} [Rekening: ${newResolved.resolvedAccountName}]`,
+        paymentMethod: 'Rekening & Deposit Perusahaan',
         status: 'approved',
         receiptNumber: m.workOrderNumber,
         receiptProofUrl: m.receiptProofUrl,
-        accountId: newDep?.id || m.accountId,
-        accountName: newDep ? `Deposit: ${newDep.companyName}` : m.accountName || 'Kas Utama Bengkel'
+        accountId: newResolved.resolvedAccountId,
+        accountName: newResolved.resolvedAccountName
       };
       const exists = updatedFinances.some(f => f.id === linkedFinanceId);
       updatedFinances = exists
@@ -3864,7 +4741,7 @@ export function App() {
       'maintenance',
       'update',
       'Ubah SPK Perawatan',
-      `Pembaruan data servis unit ${m.nopol} (${m.serviceType}).`,
+      `Pembaruan data servis unit ${m.nopol} (${m.serviceType}) pada ${newResolved.resolvedAccountName}.`,
       m.id,
       m.nopol,
       undefined,
@@ -3873,46 +4750,50 @@ export function App() {
     persistAll({
       maintenance: updated,
       finances: updatedFinances,
-      companyDeposits: updatedCompanyDeposits
+      accounts: workingAccounts,
+      companyDeposits: workingDeposits
     });
-    pushToGas('updateMaintenance', m);
-    showToast('Data perawatan & Buku Kas Operasional berhasil diperbarui!');
+    pushToGas('updateMaintenance', enrichedMaint);
+    showToast('Data perawatan, Rekening Perusahaan & Buku Kas berhasil diperbarui!');
   };
 
   const handleDeleteMaintenance = (id: string) => {
     const targetId = String(id || '').trim();
     if (!targetId) return;
+    const safeAccounts = asArray<FinancialAccount>(accounts);
     const safeDeposits = asArray<CompanyDeposit>(companyDeposits);
     const target = maintenance.find(m => String(m.id).trim() === targetId);
     const updated = maintenance.filter(m => String(m.id).trim() !== targetId);
     setMaintenance(updated);
 
+    let updatedAccounts = safeAccounts;
     let updatedCompanyDeposits = safeDeposits;
     if (target && target.totalCost > 0) {
       const veh = vehicles.find(v => v.id === target.vehicleId || v.nopol === target.nopol);
-      const matchedDep =
-        safeDeposits.find(d => (target.companyId && d.id === target.companyId) || (target.accountId && d.id === target.accountId)) ||
-        safeDeposits.find(d => target.companyName && d.companyName.toLowerCase() === target.companyName.toLowerCase()) ||
-        safeDeposits.find(d => veh?.ownerCompany && d.companyName.toLowerCase() === veh.ownerCompany.toLowerCase());
-
-      if (matchedDep) {
-        updatedCompanyDeposits = safeDeposits.map(dep => {
-          if (dep.id === matchedDep.id) {
-            const nextBal = (dep.currentBalance || 0) + target.totalCost;
-            const nextDep: CompanyDeposit = {
-              ...dep,
-              currentBalance: nextBal,
-              totalUsed: Math.max(0, (dep.totalUsed || 0) - target.totalCost),
-              status: nextBal <= (dep.minimumBalanceWarning || 0) ? 'warning' : 'active'
-            };
-            pushToGas('updateCompanyDeposit', nextDep);
-            return nextDep;
-          }
-          return dep;
-        });
-        setCompanyDeposits(updatedCompanyDeposits);
-        saveStoredCompanyDeposits(updatedCompanyDeposits);
-      }
+      const resolved = resolveCentralCompanyAccountAndDeposit({
+        accountId: target.accountId,
+        accountName: target.accountName,
+        companyId: target.companyId,
+        companyName: target.companyName,
+        ownerCompany: veh?.ownerCompany,
+        safeAccounts,
+        safeDeposits
+      });
+      const refunded = applyCentralCashFlowDelta({
+        safeAccounts,
+        safeDeposits,
+        account: resolved.matchedAccount,
+        deposit: resolved.matchedDeposit,
+        amountDelta: target.totalCost,
+        isUsageAdjustment: true
+      });
+      updatedAccounts = refunded.updatedAccounts;
+      updatedCompanyDeposits = refunded.updatedDeposits;
+      setAccounts(updatedAccounts);
+      setCompanyDeposits(updatedCompanyDeposits);
+      saveStoredCompanyDeposits(updatedCompanyDeposits);
+      if (refunded.changedAccount) pushToGas('updateAccount', refunded.changedAccount);
+      if (refunded.changedDeposit) pushToGas('updateCompanyDeposit', refunded.changedDeposit);
     }
 
     const linkedFinanceId = `FIN-SRV-${targetId}`;
@@ -3925,7 +4806,7 @@ export function App() {
       'maintenance',
       'delete',
       'Hapus SPK Perawatan',
-      `Penghapusan data servis bengkel ${target?.nopol || targetId} & pengembalian saldo deposit.`,
+      `Penghapusan data servis bengkel ${target?.nopol || targetId} & pengembalian saldo Rekening Perusahaan.`,
       targetId,
       target?.nopol || targetId,
       undefined,
@@ -3934,11 +4815,12 @@ export function App() {
     persistAll({
       maintenance: updated,
       finances: updatedFinances,
+      accounts: updatedAccounts,
       companyDeposits: updatedCompanyDeposits
     });
     pushToGas('deleteMaintenance', { id: targetId });
     pushToGas('deleteFinance', { id: linkedFinanceId });
-    showToast('Data perawatan dihapus & saldo deposit dikembalikan', 'info');
+    showToast('Data perawatan dihapus & saldo Rekening Perusahaan dikembalikan', 'info');
   };
 
   // --- Handlers: Drivers ---

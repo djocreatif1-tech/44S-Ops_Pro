@@ -337,6 +337,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
     bankOrProvider: 'Bank Central Asia (BCA)',
     accountType: 'bank' as 'bank' | 'cash' | 'etoll' | 'other',
     initialBalance: 0,
+    companyId: '',
+    companyName: '',
     notes: ''
   });
 
@@ -348,6 +350,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
     bankOrProvider: '',
     accountType: 'bank' as 'bank' | 'cash' | 'etoll' | 'other',
     currentBalance: 0,
+    companyId: '',
+    companyName: '',
     notes: ''
   });
 
@@ -391,7 +395,12 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
     }
 
     const matchesVehicle = selectedVehicle === 'all' || f.vehicleId === selectedVehicle || f.nopol === selectedVehicle;
-    const matchesAccount = selectedAccountFilter === 'all' || f.accountId === selectedAccountFilter;
+    const selectedAccObj = selectedAccountFilter !== 'all' ? safeAccounts.find(a => a.id === selectedAccountFilter) : undefined;
+    const matchesAccount =
+      selectedAccountFilter === 'all' ||
+      f.accountId === selectedAccountFilter ||
+      (selectedAccObj && f.accountName && f.accountName.toLowerCase() === selectedAccObj.accountName.toLowerCase()) ||
+      (selectedAccObj?.companyId && f.companyId === selectedAccObj.companyId);
 
     // Company Deposit Filter
     const matchesCompany =
@@ -811,6 +820,9 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
   // Submit Buat Akun Baru
   const handleSubmitAccount = (e: React.FormEvent) => {
     e.preventDefault();
+    const matchedComp = safeCompanyDeposits.find(
+      c => c.id === accountFormData.companyId || (accountFormData.companyName && c.companyName.toLowerCase() === accountFormData.companyName.toLowerCase())
+    );
     const newAcc: FinancialAccount = {
       id: 'ACC-' + Date.now().toString().slice(-4),
       accountName: accountFormData.accountName,
@@ -820,6 +832,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
       initialBalance: Number(accountFormData.initialBalance) || 0,
       currentBalance: Number(accountFormData.initialBalance) || 0,
       color: 'blue',
+      companyId: matchedComp?.id || accountFormData.companyId || undefined,
+      companyName: matchedComp?.companyName || accountFormData.companyName || undefined,
       notes: accountFormData.notes
     };
 
@@ -831,6 +845,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
       bankOrProvider: 'Bank Central Asia (BCA)',
       accountType: 'bank',
       initialBalance: 0,
+      companyId: '',
+      companyName: '',
       notes: ''
     });
   };
@@ -845,6 +861,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
       bankOrProvider: acc.bankOrProvider,
       accountType: acc.accountType,
       currentBalance: acc.currentBalance,
+      companyId: acc.companyId || '',
+      companyName: acc.companyName || '',
       notes: acc.notes || ''
     });
     setIsEditAccountModalOpen(true);
@@ -854,6 +872,9 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
   const handleEditAccountSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedAccount || !onUpdateAccount) return;
+    const matchedComp = safeCompanyDeposits.find(
+      c => c.id === editAccountFormData.companyId || (editAccountFormData.companyName && c.companyName.toLowerCase() === editAccountFormData.companyName.toLowerCase())
+    );
 
     const updated: FinancialAccount = {
       ...selectedAccount,
@@ -862,6 +883,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
       bankOrProvider: editAccountFormData.bankOrProvider,
       accountType: editAccountFormData.accountType,
       currentBalance: Number(editAccountFormData.currentBalance) || 0,
+      companyId: matchedComp?.id || editAccountFormData.companyId || undefined,
+      companyName: matchedComp?.companyName || editAccountFormData.companyName || undefined,
       notes: editAccountFormData.notes
     };
 
@@ -1221,10 +1244,26 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
           </div>
         </div>
 
+        {safeCompanyDeposits.length === 0 ? (
+          <div className="p-6 rounded-xl border border-dashed border-indigo-200 bg-indigo-50/30 text-center space-y-1.5">
+            <p className="text-xs font-bold text-indigo-900">
+              Belum Ada Data Deposit Perusahaan di Google Spreadsheet (Tanpa Data Dummy)
+            </p>
+            <p className="text-[11px] text-slate-500 max-w-xl mx-auto">
+              Klik tombol <span className="font-bold text-indigo-700">+ Rekanan</span> atau buka tab <span className="font-bold text-indigo-700">Manajemen Deposit</span> untuk menambahkan perusahaan rekanan beserta saldo deposit awalnya. Sistem otomatis membuat &amp; menyinkronkan Rekening Perusahaan terpusat ke Google Spreadsheet.
+            </p>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
           {safeCompanyDeposits.map((comp) => {
             const isLow = (comp.currentBalance || 0) <= (comp.minimumBalanceWarning || 0);
             const isFiltered = selectedCompanyFilter === comp.id;
+            const linkedAcc = safeAccounts.find(
+              a =>
+                (a.companyId && a.companyId === comp.id) ||
+                (a.companyName && a.companyName.toLowerCase() === comp.companyName.toLowerCase()) ||
+                a.accountName.toLowerCase().includes(comp.companyName.toLowerCase())
+            );
 
             return (
               <div
@@ -1258,6 +1297,11 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                         {comp.companyName}
                       </h4>
                       <p className="text-[10px] text-slate-400">PIC: {comp.picName} ({comp.picPhone})</p>
+                      {linkedAcc && (
+                        <p className="text-[10px] text-blue-600 font-semibold mt-0.5 truncate" title={`Terhubung ke Rekening: ${linkedAcc.accountName}`}>
+                          Rekening: {linkedAcc.accountName}
+                        </p>
+                      )}
                     </div>
                     {onUpdateCompanyDeposit && (
                       <button
@@ -1284,12 +1328,20 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                     )}
                   </div>
 
-                  <div className="mt-2 pt-2 border-t border-slate-200/60">
-                    <span className="text-[10px] text-slate-400 block">Sisa Saldo Deposit:</span>
+                  <div className="mt-2 pt-2 border-t border-slate-200/60 space-y-1">
+                    <span className="text-[10px] text-slate-400 block">Sisa Saldo Deposit Terpusat:</span>
                     <p className={`text-base font-bold font-mono ${isLow ? 'text-amber-700' : 'text-indigo-700'}`}>
                       {formatRupiah(comp.currentBalance)}
                     </p>
-                    <div className="mt-1 flex items-center justify-between text-[9px] text-slate-400">
+                    <div className="flex items-center justify-between text-[9px] text-slate-500">
+                      <span>Total Top-Up Masuk:</span>
+                      <span className="font-mono font-semibold text-emerald-700">+{formatRupiah(comp.totalTopUp || 0)}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-[9px] text-slate-500">
+                      <span>Terpakai Transaksi:</span>
+                      <span className="font-mono font-semibold text-rose-700">-{formatRupiah(comp.totalUsed || 0)}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-[9px] text-slate-400">
                       <span>Batas Waspada:</span>
                       <span className="font-mono font-medium">{formatRupiah(comp.minimumBalanceWarning)}</span>
                     </div>
@@ -1308,7 +1360,7 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                         : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
                     }`}
                   >
-                    {isFiltered ? '✓ Filter Aktif' : 'Lihat Beban'}
+                    {isFiltered ? '✓ Filter Aktif' : 'Lihat Arus Kas'}
                   </button>
                   <button
                     type="button"
@@ -1317,7 +1369,7 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                         companyId: comp.id,
                         amount: 15000000,
                         paymentMethod: 'Transfer Bank BCA',
-                        accountId: safeAccounts[0]?.id || '',
+                        accountId: linkedAcc?.id || safeAccounts[0]?.id || '',
                         notes: `Top-up deposit untuk ${comp.companyName}`,
                         receiptProofUrl: ''
                       });
@@ -1332,9 +1384,10 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
             );
           })}
         </div>
+        )}
       </div>
 
-      {/* 1. AKUN SALDO REKENING & KAS OPERASIONAL */}
+      {/* 1. AKUN SALDO REKENING PERUSAHAAN & SENTRALISASI ARUS KAS (SINKRON SPREADSHEET) */}
       <div className="bg-white border border-slate-200 p-5 rounded-2xl shadow-xs space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
           <div className="flex items-center gap-2.5">
@@ -1342,79 +1395,164 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
               <Building2 className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="text-xs font-bold text-slate-800">Daftar Akun Saldo Rekening &amp; Kas Operasional</h3>
-              <p className="text-[11px] text-slate-400">Total Likuiditas Kas &amp; Bank: <span className="font-mono font-bold text-blue-600">{formatRupiah(totalLiquidity)}</span></p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-xs font-bold text-slate-800">
+                  Rekening Perusahaan &amp; Sentralisasi Arus Kas Operasional (Sinkron Spreadsheet)
+                </h3>
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  Arus Kas Terpusat &amp; Real-Time Spreadsheet
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Total Saldo Seluruh Rekening Perusahaan:{' '}
+                <span className="font-mono font-bold text-blue-600">{formatRupiah(totalLiquidity)}</span>
+                {' '}• Semua transaksi Deposit, BBM, Trip Sheet, Servis, Peralatan, Uang Saku &amp; Pajak bermuara di Rekening Perusahaan ini.
+              </p>
             </div>
           </div>
-          <span className="text-[11px] bg-slate-50 text-slate-600 border border-slate-200 px-2.5 py-1 rounded-full font-medium self-start sm:self-auto">
-            {accounts.length} Akun Aktif
-          </span>
+          <div className="flex items-center gap-2 self-start sm:self-auto">
+            {selectedAccountFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setSelectedAccountFilter('all')}
+                className="text-[11px] bg-blue-600 text-white px-2.5 py-1 rounded-full font-bold hover:bg-blue-700 transition"
+              >
+                Reset Filter Rekening
+              </button>
+            )}
+            <span className="text-[11px] bg-slate-50 text-slate-600 border border-slate-200 px-2.5 py-1 rounded-full font-medium">
+              {accounts.length} Rekening Terpusat
+            </span>
+          </div>
         </div>
 
+        {accounts.length === 0 ? (
+          <div className="p-6 rounded-xl border border-dashed border-blue-200 bg-blue-50/30 text-center space-y-2">
+            <p className="text-xs font-bold text-blue-900">
+              Belum Ada Rekening Perusahaan Tersimpan di Google Spreadsheet (Bebas Data Dummy)
+            </p>
+            <p className="text-[11px] text-slate-500 max-w-xl mx-auto">
+              Silakan klik tombol <span className="font-bold text-blue-700">+ Akun / Rekening</span> di bagian atas atau tambahkan <span className="font-bold text-indigo-700">Deposit Perusahaan</span>. Setiap transaksi deposit maupun pengeluaran operasional akan otomatis terpusat pada Rekening Perusahaan dan tersimpan langsung ke Google Spreadsheet.
+            </p>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
           {accounts.map((acc) => {
             const isBank = acc.accountType === 'bank';
             const isCash = acc.accountType === 'cash';
+            const isSelectedAcc = selectedAccountFilter === acc.id;
+
+            // Hitung arus kas masuk & keluar yang terpusat pada rekening ini dari Buku Kas (safeFinances)
+            const accFinances = safeFinances.filter(
+              f =>
+                f.accountId === acc.id ||
+                (f.accountName && f.accountName.toLowerCase() === acc.accountName.toLowerCase()) ||
+                (acc.companyId && f.companyId === acc.companyId)
+            );
+            const accCashIn = accFinances
+              .filter(f => f.type === 'income')
+              .reduce((sum, f) => sum + (Number(f.amount) || 0), 0);
+            const accCashOut = accFinances
+              .filter(f => f.type === 'expense')
+              .reduce((sum, f) => sum + (Number(f.amount) || 0), 0);
 
             return (
               <div
                 key={acc.id}
-                className="p-4 rounded-xl border border-slate-200/80 bg-slate-50/50 hover:bg-white hover:border-blue-200 hover:shadow-xs transition relative group"
+                className={`p-4 rounded-xl border transition relative group flex flex-col justify-between ${
+                  isSelectedAcc
+                    ? 'border-blue-500 bg-blue-50/25 shadow-xs'
+                    : 'border-slate-200/80 bg-slate-50/50 hover:bg-white hover:border-blue-200 hover:shadow-xs'
+                }`}
               >
-                <div className="flex items-start justify-between gap-2 mb-2">
-                  <div className="flex items-center gap-2">
-                    <div className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold ${
-                      isBank ? 'bg-blue-100 text-blue-700' : isCash ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
-                    }`}>
-                      {isBank ? <Building2 className="w-3.5 h-3.5" /> : isCash ? <Banknote className="w-3.5 h-3.5" /> : <CreditCard className="w-3.5 h-3.5" />}
+                <div>
+                  <div className="flex items-start justify-between gap-2 mb-2">
+                    <div className="flex items-center gap-2">
+                      <div className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold ${
+                        isBank ? 'bg-blue-100 text-blue-700' : isCash ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
+                      }`}>
+                        {isBank ? <Building2 className="w-3.5 h-3.5" /> : isCash ? <Banknote className="w-3.5 h-3.5" /> : <CreditCard className="w-3.5 h-3.5" />}
+                      </div>
+                      <div>
+                        <h4 className="text-xs font-bold text-slate-800 leading-snug line-clamp-1" title={acc.accountName}>
+                          {acc.accountName}
+                        </h4>
+                        <p className="text-[10px] text-slate-400 font-mono">{acc.accountNumber}</p>
+                        {acc.companyName && (
+                          <span className="inline-block mt-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/60">
+                            {acc.companyName}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div>
-                      <h4 className="text-xs font-bold text-slate-800 leading-snug line-clamp-1">{acc.accountName}</h4>
-                      <p className="text-[10px] text-slate-400 font-mono">{acc.accountNumber}</p>
+                    <div className="flex items-center gap-1">
+                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase ${
+                        isBank ? 'bg-blue-50 text-blue-600' : isCash ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'
+                      }`}>
+                        {acc.accountType}
+                      </span>
+                      {perms.canEditAccount && onUpdateAccount && (
+                        <button
+                          onClick={() => handleOpenEditAccount(acc)}
+                          className="p-1 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded transition"
+                          title="Edit Akun Kas"
+                        >
+                          <Edit2 className="w-3 h-3" />
+                        </button>
+                      )}
+                      {perms.canDeleteAccount && onDeleteAccount && accounts.length > 1 && (
+                        <button
+                          onClick={async () => {
+                            if (await confirmDelete(`Akun Kas/Bank "${acc.accountName}"`, 'Apakah Anda Yakin Ingin Menghapus Data?', `Bank/Provider: ${acc.bankOrProvider} • No: ${acc.accountNumber}`)) {
+                              onDeleteAccount(acc.id);
+                            }
+                          }}
+                          className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded transition"
+                          title="Hapus Akun Kas"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1">
-                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase ${
-                      isBank ? 'bg-blue-50 text-blue-600' : isCash ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'
-                    }`}>
-                      {acc.accountType}
-                    </span>
-                    {perms.canEditAccount && onUpdateAccount && (
-                      <button
-                        onClick={() => handleOpenEditAccount(acc)}
-                        className="p-1 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded transition"
-                        title="Edit Akun Kas"
-                      >
-                        <Edit2 className="w-3 h-3" />
-                      </button>
-                    )}
-                    {perms.canDeleteAccount && onDeleteAccount && accounts.length > 1 && (
-                      <button
-                        onClick={async () => {
-                          if (await confirmDelete(`Akun Kas/Bank "${acc.accountName}"`, 'Apakah Anda Yakin Ingin Menghapus Data?', `Bank/Provider: ${acc.bankOrProvider} • No: ${acc.accountNumber}`)) {
-                            onDeleteAccount(acc.id);
-                          }
-                        }}
-                        className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded transition"
-                        title="Hapus Akun Kas"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    )}
+
+                  <div className="mt-3 pt-2.5 border-t border-slate-200/60 space-y-1">
+                    <span className="text-[10px] text-slate-400 block">Saldo Terkini Terpusat:</span>
+                    <p className={`text-base font-bold font-mono ${acc.currentBalance >= 0 ? 'text-slate-800' : 'text-rose-600'}`}>
+                      {formatRupiah(acc.currentBalance)}
+                    </p>
+                    <div className="flex items-center justify-between text-[10px] text-slate-500 pt-1">
+                      <span>Kas Masuk / Deposit:</span>
+                      <span className="font-mono font-bold text-emerald-700">+{formatRupiah(accCashIn)}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-slate-500">
+                      <span>Kas Keluar Transaksi:</span>
+                      <span className="font-mono font-bold text-rose-700">-{formatRupiah(accCashOut)}</span>
+                    </div>
+                    <p className="text-[10px] text-slate-400 pt-0.5 truncate">
+                      {acc.bankOrProvider} • {accFinances.length} Transaksi
+                    </p>
                   </div>
                 </div>
 
-                <div className="mt-3 pt-2.5 border-t border-slate-200/60">
-                  <span className="text-[10px] text-slate-400 block mb-0.5">Saldo Terkini:</span>
-                  <p className={`text-base font-bold font-mono ${acc.currentBalance >= 0 ? 'text-slate-800' : 'text-rose-600'}`}>
-                    {formatRupiah(acc.currentBalance)}
-                  </p>
-                  <p className="text-[10px] text-slate-400 mt-0.5 truncate">{acc.bankOrProvider}</p>
+                <div className="mt-3 pt-2 border-t border-slate-200/50 flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAccountFilter(isSelectedAcc ? 'all' : acc.id)}
+                    className={`w-full text-[10px] px-2.5 py-1.5 rounded-lg font-bold transition text-center ${
+                      isSelectedAcc
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-200'
+                    }`}
+                  >
+                    {isSelectedAcc ? '✓ Menampilkan Mutasi Rekening Ini' : 'Lihat Mutasi & Arus Kas Rekening'}
+                  </button>
                 </div>
               </div>
             );
           })}
         </div>
+        )}
       </div>
 
       {activeSubTab === 'general_cash' && (
@@ -2844,6 +2982,34 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
               </div>
 
               <div>
+                <label className="text-slate-700 font-semibold block mb-1">Perusahaan Pemilik Rekening (Sentralisasi Arus Kas)</label>
+                <select
+                  value={accountFormData.companyId}
+                  onChange={(e) => {
+                    const comp = safeCompanyDeposits.find(c => c.id === e.target.value);
+                    setAccountFormData({
+                      ...accountFormData,
+                      companyId: e.target.value,
+                      companyName: comp ? comp.companyName : accountFormData.companyName
+                    });
+                  }}
+                  className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-hidden focus:border-blue-500 font-medium"
+                >
+                  <option value="">-- Pilih Perusahaan / Ketik Manual di Bawah --</option>
+                  {safeCompanyDeposits.map(c => (
+                    <option key={c.id} value={c.id}>{c.companyName} ({c.companyCode})</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  placeholder="Atau ketik nama perusahaan pemilik rekening..."
+                  value={accountFormData.companyName}
+                  onChange={(e) => setAccountFormData({ ...accountFormData, companyName: e.target.value })}
+                  className="mt-1.5 w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-hidden focus:border-blue-500"
+                />
+              </div>
+
+              <div>
                 <label className="text-slate-700 font-semibold block mb-1">Saldo Awal (Rp)</label>
                 <input
                   type="number"
@@ -2947,6 +3113,34 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                   value={editAccountFormData.accountNumber}
                   onChange={(e) => setEditAccountFormData({ ...editAccountFormData, accountNumber: e.target.value })}
                   className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-hidden focus:border-blue-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-slate-700 font-semibold block mb-1">Perusahaan Pemilik Rekening (Sentralisasi Arus Kas)</label>
+                <select
+                  value={editAccountFormData.companyId}
+                  onChange={(e) => {
+                    const comp = safeCompanyDeposits.find(c => c.id === e.target.value);
+                    setEditAccountFormData({
+                      ...editAccountFormData,
+                      companyId: e.target.value,
+                      companyName: comp ? comp.companyName : editAccountFormData.companyName
+                    });
+                  }}
+                  className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-hidden focus:border-blue-500 font-medium"
+                >
+                  <option value="">-- Pilih Perusahaan / Ketik Manual di Bawah --</option>
+                  {safeCompanyDeposits.map(c => (
+                    <option key={c.id} value={c.id}>{c.companyName} ({c.companyCode})</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  placeholder="Atau ketik nama perusahaan pemilik rekening..."
+                  value={editAccountFormData.companyName}
+                  onChange={(e) => setEditAccountFormData({ ...editAccountFormData, companyName: e.target.value })}
+                  className="mt-1.5 w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-hidden focus:border-blue-500"
                 />
               </div>
 
