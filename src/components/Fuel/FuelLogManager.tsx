@@ -119,7 +119,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
   const [logDate, setLogDate] = useState('2026-08-21');
   const [driverName, setDriverName] = useState(safeVehicles[0]?.assignedDriver || '');
   const [fuelType, setFuelType] = useState<FuelType>(safeVehicles[0]?.fuelType || 'Bio Solar');
-  const [volumeLiters, setVolumeLiters] = useState<number>(100);
+  const [totalCostInput, setTotalCostInput] = useState<number>(400000);
   const [pricePerLiter, setPricePerLiter] = useState<number>(6800);
   const [currentOdo, setCurrentOdo] = useState<number>(safeVehicles[0]?.currentOdometer || 0);
   const [lastOdo, setLastOdo] = useState<number>((safeVehicles[0]?.currentOdometer || 0) - 300);
@@ -137,6 +137,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
     driverName: '',
     date: '',
     fuelType: 'Bio Solar' as FuelType,
+    totalCost: 0,
     volumeLiters: 0,
     pricePerLiter: 0,
     odometer: 0,
@@ -147,6 +148,14 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
     receiptProofUrl: '',
     notes: ''
   });
+
+  const getDefaultFuelPrice = (ft: FuelType): number => {
+    if (ft === 'Bio Solar') return 6800;
+    if (ft === 'Solar Dexlite') return 14500;
+    if (ft === 'Pertamina Dex') return 15100;
+    if (ft === 'Pertalite') return 10000;
+    return 13500;
+  };
 
   // Handle vehicle change in form to prefill data
   const handleVehicleSelectInForm = (vId: string) => {
@@ -169,22 +178,24 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
       } else {
         setLastOdo(Math.max(0, v.currentOdometer - 300));
       }
-      if (v.fuelType === 'Bio Solar') setPricePerLiter(6800);
-      else if (v.fuelType === 'Solar Dexlite') setPricePerLiter(14500);
-      else if (v.fuelType === 'Pertalite') setPricePerLiter(10000);
-      else setPricePerLiter(13500);
+      setPricePerLiter(getDefaultFuelPrice(v.fuelType));
     }
   };
 
-  // Calculations for Add Form Preview
+  // Calculations for Add Form Preview (Alur Dibalik: Input Nominal -> Otomatis Hitung Liter)
   const distance = Math.max(0, currentOdo - lastOdo);
-  const totalCost = volumeLiters * pricePerLiter;
+  const totalCost = Math.max(0, Number(totalCostInput) || 0);
+  const volumeLiters = pricePerLiter > 0 ? parseFloat((totalCost / pricePerLiter).toFixed(2)) : 0;
   const kmPerLiter = volumeLiters > 0 ? parseFloat((distance / volumeLiters).toFixed(2)) : 0;
 
-  // Calculations for Edit Form Preview
+  // Calculations for Edit Form Preview (Alur Dibalik: Input Nominal -> Otomatis Hitung Liter)
   const editDistance = Math.max(0, editFormData.odometer - editFormData.lastOdometer);
-  const editTotalCost = editFormData.volumeLiters * editFormData.pricePerLiter;
-  const editKmPerLiter = editFormData.volumeLiters > 0 ? parseFloat((editDistance / editFormData.volumeLiters).toFixed(2)) : 0;
+  const editTotalCost = Math.max(0, Number(editFormData.totalCost) || 0);
+  const editVolumeLiters =
+    editFormData.pricePerLiter > 0
+      ? parseFloat((editTotalCost / editFormData.pricePerLiter).toFixed(2))
+      : editFormData.volumeLiters;
+  const editKmPerLiter = editVolumeLiters > 0 ? parseFloat((editDistance / editVolumeLiters).toFixed(2)) : 0;
 
   // Filtered Logs
   const filteredLogs = safeFuelLogs.filter((log) => {
@@ -285,6 +296,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
       driverName: log.driverName,
       date: log.date,
       fuelType: log.fuelType,
+      totalCost: log.totalCost || Math.round((log.volumeLiters || 0) * (log.pricePerLiter || 0)),
       volumeLiters: log.volumeLiters,
       pricePerLiter: log.pricePerLiter,
       odometer: log.odometer,
@@ -313,7 +325,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
       driverName: editFormData.driverName,
       date: editFormData.date,
       fuelType: editFormData.fuelType,
-      volumeLiters: Number(editFormData.volumeLiters) || 0,
+      volumeLiters: Number(editVolumeLiters) || 0,
       pricePerLiter: Number(editFormData.pricePerLiter) || 0,
       totalCost: editTotalCost,
       odometer: Number(editFormData.odometer) || 0,
@@ -698,7 +710,11 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Jenis Bahan Bakar</label>
                   <select
                     value={fuelType}
-                    onChange={(e) => setFuelType(e.target.value as FuelType)}
+                    onChange={(e) => {
+                      const nextType = e.target.value as FuelType;
+                      setFuelType(nextType);
+                      setPricePerLiter(getDefaultFuelPrice(nextType));
+                    }}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-hidden focus:border-blue-500"
                   >
                     <option value="Bio Solar">Bio Solar (Subsidi)</option>
@@ -709,27 +725,75 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   </select>
                 </div>
 
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-1">Volume Liter *</label>
+                <div className="md:col-span-2 p-3.5 bg-emerald-50/60 border border-emerald-200 rounded-xl space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-emerald-950 font-bold block">
+                      Nominal Pengisian BBM (Rp) *
+                    </label>
+                    <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
+                      Input Nominal Bulat &rarr; Liter Menyesuaikan Otomatis
+                    </span>
+                  </div>
                   <input
                     type="number"
-                    step="0.1"
+                    step="1000"
+                    min="0"
                     required
-                    value={volumeLiters}
-                    onChange={(e) => setVolumeLiters(parseFloat(e.target.value) || 0)}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono font-bold focus:outline-hidden focus:border-blue-500"
+                    placeholder="Contoh: 200000 atau 400000"
+                    value={totalCostInput}
+                    onChange={(e) => setTotalCostInput(parseInt(e.target.value, 10) || 0)}
+                    className="w-full bg-white border border-emerald-300 rounded-lg px-3 py-2 text-slate-900 font-mono font-bold text-sm focus:outline-hidden focus:border-emerald-600"
                   />
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <span className="text-[10px] text-slate-500 font-semibold mr-1">Nominal Cepat:</span>
+                    {[100000, 200000, 300000, 400000, 500000, 750000, 1000000].map((nom) => (
+                      <button
+                        key={nom}
+                        type="button"
+                        onClick={() => setTotalCostInput(nom)}
+                        className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition cursor-pointer ${
+                          totalCostInput === nom
+                            ? 'bg-emerald-600 text-white border-emerald-700 shadow-2xs'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-emerald-50 hover:border-emerald-300'
+                        }`}
+                      >
+                        {formatRupiah(nom)}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div>
-                  <label className="text-slate-700 font-semibold block mb-1">Harga per Liter (Rp)</label>
+                  <label className="text-slate-700 font-semibold block mb-1">Harga per Liter Berlaku (Rp) *</label>
                   <input
                     type="number"
                     required
+                    min="1"
                     value={pricePerLiter}
                     onChange={(e) => setPricePerLiter(parseInt(e.target.value, 10) || 0)}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-hidden focus:border-blue-500"
                   />
+                </div>
+
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-1">
+                    Jumlah Liter (Otomatis Menyesuaikan)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      step="0.01"
+                      readOnly
+                      value={volumeLiters}
+                      className="w-full bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 pr-14 text-blue-700 font-mono font-bold focus:outline-hidden cursor-not-allowed"
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-500">
+                      Liter
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-slate-400 mt-0.5 font-mono">
+                    {formatRupiah(totalCost)} &divide; {formatRupiah(pricePerLiter)}/L = {volumeLiters} L
+                  </p>
                 </div>
 
                 <div>
@@ -920,7 +984,14 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Jenis Bahan Bakar</label>
                   <select
                     value={editFormData.fuelType}
-                    onChange={(e) => setEditFormData({ ...editFormData, fuelType: e.target.value as FuelType })}
+                    onChange={(e) => {
+                      const nextType = e.target.value as FuelType;
+                      setEditFormData({
+                        ...editFormData,
+                        fuelType: nextType,
+                        pricePerLiter: getDefaultFuelPrice(nextType)
+                      });
+                    }}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-hidden focus:border-blue-500"
                   >
                     <option value="Bio Solar">Bio Solar (Subsidi)</option>
@@ -931,27 +1002,84 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   </select>
                 </div>
 
-                <div>
-                  <label className="text-slate-700 font-semibold block mb-1">Volume Liter *</label>
+                <div className="md:col-span-2 p-3.5 bg-emerald-50/60 border border-emerald-200 rounded-xl space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-emerald-950 font-bold block">
+                      Nominal Pengisian BBM (Rp) *
+                    </label>
+                    <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
+                      Input Nominal Bulat &rarr; Liter Menyesuaikan Otomatis
+                    </span>
+                  </div>
                   <input
                     type="number"
-                    step="0.1"
+                    step="1000"
+                    min="0"
                     required
-                    value={editFormData.volumeLiters}
-                    onChange={(e) => setEditFormData({ ...editFormData, volumeLiters: parseFloat(e.target.value) || 0 })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono font-bold focus:outline-hidden focus:border-blue-500"
+                    value={editFormData.totalCost}
+                    onChange={(e) =>
+                      setEditFormData({
+                        ...editFormData,
+                        totalCost: parseInt(e.target.value, 10) || 0
+                      })
+                    }
+                    className="w-full bg-white border border-emerald-300 rounded-lg px-3 py-2 text-slate-900 font-mono font-bold text-sm focus:outline-hidden focus:border-emerald-600"
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <span className="text-[10px] text-slate-500 font-semibold mr-1">Nominal Cepat:</span>
+                    {[100000, 200000, 300000, 400000, 500000, 750000, 1000000].map((nom) => (
+                      <button
+                        key={nom}
+                        type="button"
+                        onClick={() => setEditFormData({ ...editFormData, totalCost: nom })}
+                        className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition cursor-pointer ${
+                          editFormData.totalCost === nom
+                            ? 'bg-emerald-600 text-white border-emerald-700 shadow-2xs'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-emerald-50 hover:border-emerald-300'
+                        }`}
+                      >
+                        {formatRupiah(nom)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-slate-700 font-semibold block mb-1">Harga per Liter Berlaku (Rp) *</label>
+                  <input
+                    type="number"
+                    required
+                    min="1"
+                    value={editFormData.pricePerLiter}
+                    onChange={(e) =>
+                      setEditFormData({
+                        ...editFormData,
+                        pricePerLiter: parseInt(e.target.value, 10) || 0
+                      })
+                    }
+                    className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-hidden focus:border-blue-500"
                   />
                 </div>
 
                 <div>
-                  <label className="text-slate-700 font-semibold block mb-1">Harga per Liter (Rp)</label>
-                  <input
-                    type="number"
-                    required
-                    value={editFormData.pricePerLiter}
-                    onChange={(e) => setEditFormData({ ...editFormData, pricePerLiter: parseInt(e.target.value, 10) || 0 })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-hidden focus:border-blue-500"
-                  />
+                  <label className="text-slate-700 font-semibold block mb-1">
+                    Jumlah Liter (Otomatis Menyesuaikan)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      step="0.01"
+                      readOnly
+                      value={editVolumeLiters}
+                      className="w-full bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 pr-14 text-blue-700 font-mono font-bold focus:outline-hidden cursor-not-allowed"
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-500">
+                      Liter
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-slate-400 mt-0.5 font-mono">
+                    {formatRupiah(editTotalCost)} &divide; {formatRupiah(editFormData.pricePerLiter)}/L = {editVolumeLiters} L
+                  </p>
                 </div>
 
                 <div>
