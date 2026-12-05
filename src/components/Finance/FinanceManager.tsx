@@ -268,9 +268,9 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
     incomeSourceType: 'rental',
     nonRentalCategoryId: safeNonRentalCategories[0]?.id || '',
     customerOrPayer: '',
-    amount: 350000,
-    tripCode: 'TRIP-202608-010',
-    description: 'Uang jalan & makan pengemudi rute harian.',
+    amount: 0,
+    tripCode: '',
+    description: '',
     paymentMethod: 'Cash / Uang Kas',
     status: 'approved',
     receiptNumber: '',
@@ -310,10 +310,10 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
   // Form State: Top-Up Deposit Perusahaan
   const [topUpData, setTopUpData] = useState({
     companyId: safeCompanyDeposits[0]?.id || '',
-    amount: 15000000,
+    amount: 0,
     paymentMethod: 'Transfer Bank BCA',
     accountId: safeAccounts[0]?.id || '',
-    notes: 'Top-up saldo operasional armada proyek bulanan',
+    notes: '',
     receiptProofUrl: ''
   });
 
@@ -325,8 +325,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
     picPhone: '',
     picEmail: '',
     address: '',
-    initialDeposit: 25000000,
-    minimumBalanceWarning: 10000000,
+    initialDeposit: 0,
+    minimumBalanceWarning: 0,
     notes: ''
   });
 
@@ -359,8 +359,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
   const [transferData, setTransferData] = useState({
     fromAccountId: safeAccounts[0]?.id || '',
     toAccountId: safeAccounts[1]?.id || '',
-    amount: 1000000,
-    notes: 'Penambahan kasir operasional pool'
+    amount: 0,
+    notes: ''
   });
 
   // Filtered Transactions
@@ -648,7 +648,7 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
       receiptProofUrl: '',
       companyId: '',
       companyName: '',
-      amount: 350000,
+      amount: 0,
       description: ''
     }));
   };
@@ -759,10 +759,10 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
     setIsTopUpModalOpen(false);
     setTopUpData({
       companyId: safeCompanyDeposits[0]?.id || '',
-      amount: 15000000,
+      amount: 0,
       paymentMethod: 'Transfer Bank BCA',
       accountId: safeAccounts[0]?.id || '',
-      notes: 'Top-up saldo operasional armada proyek bulanan',
+      notes: '',
       receiptProofUrl: ''
     });
   };
@@ -1213,8 +1213,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                   picPhone: '',
                   picEmail: '',
                   address: '',
-                  initialDeposit: 25000000,
-                  minimumBalanceWarning: 10000000,
+                  initialDeposit: 0,
+                  minimumBalanceWarning: 0,
                   notes: ''
                 });
                 setIsCompanyModalOpen(true);
@@ -1228,10 +1228,10 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
               onClick={() => {
                 setTopUpData({
                   companyId: safeCompanyDeposits[0]?.id || '',
-                  amount: 15000000,
+                  amount: 0,
                   paymentMethod: 'Transfer Bank BCA',
                   accountId: safeAccounts[0]?.id || '',
-                  notes: 'Top-up saldo operasional armada bulanan',
+                  notes: '',
                   receiptProofUrl: ''
                 });
                 setIsTopUpModalOpen(true);
@@ -1367,10 +1367,10 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                     onClick={() => {
                       setTopUpData({
                         companyId: comp.id,
-                        amount: 15000000,
+                        amount: 0,
                         paymentMethod: 'Transfer Bank BCA',
                         accountId: linkedAcc?.id || safeAccounts[0]?.id || '',
-                        notes: `Top-up deposit untuk ${comp.companyName}`,
+                        notes: '',
                         receiptProofUrl: ''
                       });
                       setIsTopUpModalOpen(true);
@@ -3562,8 +3562,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                 <input
                   type="number"
                   required
-                  min="100000"
-                  step="50000"
+                  min="0"
+                  step="any"
                   value={topUpData.amount}
                   onChange={(e) => setTopUpData({ ...topUpData, amount: Number(e.target.value) || 0 })}
                   className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono font-bold text-sm focus:outline-hidden focus:border-indigo-500"
@@ -3784,8 +3784,8 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Batas Waspada Minimum Saldo (Rp)</label>
                   <input
                     type="number"
-                    min="1000000"
-                    step="500000"
+                    min="0"
+                    step="any"
                     value={companyFormData.minimumBalanceWarning}
                     onChange={(e) => setCompanyFormData({ ...companyFormData, minimumBalanceWarning: Number(e.target.value) || 0 })}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono font-bold focus:outline-hidden focus:border-indigo-500"
@@ -3799,7 +3799,7 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                   <input
                     type="number"
                     min="0"
-                    step="1000000"
+                    step="any"
                     value={companyFormData.initialDeposit}
                     onChange={(e) => setCompanyFormData({ ...companyFormData, initialDeposit: Number(e.target.value) || 0 })}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono font-bold focus:outline-hidden focus:border-indigo-500"

@@ -200,21 +200,21 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
       category: 'Alat Pengikat & Terpal Muatan',
       type: 'expense',
       quantity: 1,
-      unit: 'lembar',
-      unitPrice: 750000,
-      totalAmount: 750000,
+      unit: 'unit',
+      unitPrice: 0,
+      totalAmount: 0,
       vehicleId: defaultVeh?.id || 'POOL-GENERAL',
-      supplierOrStore: 'Toko Perlengkapan Armada Mandiri',
+      supplierOrStore: '',
       condition: 'baru',
       accountId: safeAccounts[0]?.id || '',
       paymentMethod: 'Cash / Uang Kas',
       receiptNumber: 'EQ-' + Date.now().toString().slice(-4),
-      receiptProofUrl: SAMPLE_RECEIPT_IMAGE,
+      receiptProofUrl: '',
       recipientDriverId: matchedDriver?.id || '',
       recipientName: matchedDriver?.name || '',
       recipientNip: matchedDriver?.nip || '',
       recipientRole: matchedDriver?.jobTitle || 'Pengemudi Utama (Driver)',
-      handoverBy: 'Hendra Kusuma, A.Md. (Kepala Gudang)',
+      handoverBy: safeAdminStaff[0]?.name || '',
       notes: '',
       date: new Date().toISOString().slice(0, 10)
     });
@@ -940,7 +940,7 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
                   <input
                     type="number"
                     min="0"
-                    step="5000"
+                    step="any"
                     required
                     value={formData.unitPrice}
                     onChange={(e) => {

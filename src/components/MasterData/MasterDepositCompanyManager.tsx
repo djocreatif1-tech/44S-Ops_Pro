@@ -255,8 +255,8 @@ export const MasterDepositCompanyManager: React.FC<MasterDepositCompanyManagerPr
       picPhone: '',
       picEmail: '',
       address: '',
-      initialDeposit: 25000000,
-      minimumBalanceWarning: 10000000,
+      initialDeposit: 0,
+      minimumBalanceWarning: 0,
       status: 'active',
       notes: ''
     });
@@ -319,12 +319,12 @@ export const MasterDepositCompanyManager: React.FC<MasterDepositCompanyManagerPr
     setTopUpFormData({
       companyId: targetComp.id,
       date: new Date().toISOString().slice(0, 10),
-      amount: 15000000,
+      amount: 0,
       transferProofNumber: 'TRF-BCA-' + Date.now().toString().slice(-5),
       bankAccountId: safeAccounts[0]?.id || '',
       paymentMethod: 'Transfer Bank BCA',
-      notes: `Top-up penambahan dana deposit operasional ${targetComp.companyName}`,
-      receiptProofUrl: SAMPLE_RECEIPT_IMAGE
+      notes: '',
+      receiptProofUrl: ''
     });
     setIsTopUpModalOpen(true);
   };
@@ -374,8 +374,8 @@ export const MasterDepositCompanyManager: React.FC<MasterDepositCompanyManagerPr
       companyName: targetComp?.companyName || '',
       companyCode: targetComp?.companyCode || '',
       requestDate: new Date().toISOString().slice(0, 10),
-      amount: 25000000,
-      purpose: 'Penambahan Kuota Deposit Operasional Proyek',
+      amount: 0,
+      purpose: '',
       targetAccountId: safeAccounts[0]?.id || '',
       targetAccountName: safeAccounts[0]?.accountName || '',
       applicantName: targetComp?.picName || '',
@@ -383,7 +383,7 @@ export const MasterDepositCompanyManager: React.FC<MasterDepositCompanyManagerPr
       applicantRole: 'PIC Logistik Rekanan',
       urgencyLevel: 'normal',
       notes: '',
-      attachmentUrl: SAMPLE_RECEIPT_IMAGE
+      attachmentUrl: ''
     });
     setIsRequestModalOpen(true);
   };
@@ -1417,9 +1417,11 @@ export const MasterDepositCompanyManager: React.FC<MasterDepositCompanyManagerPr
                   </label>
                   <input
                     type="number"
-                    value={companyFormData.initialDeposit || ''}
-                    onChange={(e) => setCompanyFormData({ ...companyFormData, initialDeposit: Number(e.target.value) })}
-                    placeholder="25000000"
+                    step="any"
+                    min="0"
+                    value={companyFormData.initialDeposit ?? 0}
+                    onChange={(e) => setCompanyFormData({ ...companyFormData, initialDeposit: Number(e.target.value) || 0 })}
+                    placeholder="0"
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800 font-mono focus:outline-hidden focus:border-indigo-500 font-bold"
                     required
                   />
@@ -1428,11 +1430,13 @@ export const MasterDepositCompanyManager: React.FC<MasterDepositCompanyManagerPr
                   <label className="text-slate-700 font-semibold block mb-1">Batas Peringatan Minimum (Rp)</label>
                   <input
                     type="number"
-                    value={companyFormData.minimumBalanceWarning || ''}
+                    step="any"
+                    min="0"
+                    value={companyFormData.minimumBalanceWarning ?? 0}
                     onChange={(e) =>
-                      setCompanyFormData({ ...companyFormData, minimumBalanceWarning: Number(e.target.value) })
+                      setCompanyFormData({ ...companyFormData, minimumBalanceWarning: Number(e.target.value) || 0 })
                     }
-                    placeholder="10000000"
+                    placeholder="0"
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800 font-mono focus:outline-hidden focus:border-indigo-500"
                   />
                 </div>
@@ -1546,8 +1550,10 @@ export const MasterDepositCompanyManager: React.FC<MasterDepositCompanyManagerPr
                 <label className="text-slate-700 font-semibold block mb-1">Nominal Deposit Masuk (Rp) *</label>
                 <input
                   type="number"
+                  step="any"
+                  min="0"
                   value={topUpFormData.amount}
-                  onChange={(e) => setTopUpFormData({ ...topUpFormData, amount: Number(e.target.value) })}
+                  onChange={(e) => setTopUpFormData({ ...topUpFormData, amount: Number(e.target.value) || 0 })}
                   className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-base font-bold font-mono text-emerald-700 focus:outline-hidden focus:border-emerald-500"
                   required
                 />
@@ -1722,10 +1728,10 @@ export const MasterDepositCompanyManager: React.FC<MasterDepositCompanyManagerPr
                   <input
                     type="number"
                     required
-                    min={100000}
-                    step={100000}
+                    min={0}
+                    step="any"
                     value={requestFormData.amount || ''}
-                    onChange={(e) => setRequestFormData({ ...requestFormData, amount: Number(e.target.value) })}
+                    onChange={(e) => setRequestFormData({ ...requestFormData, amount: Number(e.target.value) || 0 })}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-1.5 text-slate-800 font-mono font-bold"
                   />
                   <p className="text-[10px] text-blue-600 font-mono mt-0.5">

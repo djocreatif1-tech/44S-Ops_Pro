@@ -116,14 +116,14 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
     );
     return matchedDep?.id || safeDeposits[0]?.id || '';
   });
-  const [logDate, setLogDate] = useState('2026-08-21');
+  const [logDate, setLogDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [driverName, setDriverName] = useState(safeVehicles[0]?.assignedDriver || '');
   const [fuelType, setFuelType] = useState<FuelType>(safeVehicles[0]?.fuelType || 'Bio Solar');
-  const [totalCostInput, setTotalCostInput] = useState<number>(400000);
+  const [totalCostInput, setTotalCostInput] = useState<number>(0);
   const [pricePerLiter, setPricePerLiter] = useState<number>(6800);
   const [currentOdo, setCurrentOdo] = useState<number>(safeVehicles[0]?.currentOdometer || 0);
-  const [lastOdo, setLastOdo] = useState<number>((safeVehicles[0]?.currentOdometer || 0) - 300);
-  const [fuelStation, setFuelStation] = useState('SPBU Pertamina Rest Area');
+  const [lastOdo, setLastOdo] = useState<number>(safeVehicles[0]?.currentOdometer || 0);
+  const [fuelStation, setFuelStation] = useState('SPBU Pertamina');
   const [isFullTank, setIsFullTank] = useState(true);
   const [receiptNumber, setReceiptNumber] = useState('');
   const [receiptProofUrl, setReceiptProofUrl] = useState('');
@@ -176,7 +176,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
       if (latestLog) {
         setLastOdo(latestLog.odometer);
       } else {
-        setLastOdo(Math.max(0, v.currentOdometer - 300));
+        setLastOdo(v.currentOdometer || 0);
       }
       setPricePerLiter(getDefaultFuelPrice(v.fuelType));
     }
@@ -731,17 +731,17 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                       Nominal Pengisian BBM (Rp) *
                     </label>
                     <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
-                      Input Nominal Bulat &rarr; Liter Menyesuaikan Otomatis
+                      Input Nominal Sesuai Struk &rarr; Liter Menyesuaikan Otomatis
                     </span>
                   </div>
                   <input
                     type="number"
-                    step="1000"
+                    step="any"
                     min="0"
                     required
-                    placeholder="Contoh: 200000 atau 400000"
+                    placeholder="Ketik nominal sesuai struk (misal: 530128 atau 200000)"
                     value={totalCostInput}
-                    onChange={(e) => setTotalCostInput(parseInt(e.target.value, 10) || 0)}
+                    onChange={(e) => setTotalCostInput(Number(e.target.value) || 0)}
                     className="w-full bg-white border border-emerald-300 rounded-lg px-3 py-2 text-slate-900 font-mono font-bold text-sm focus:outline-hidden focus:border-emerald-600"
                   />
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
@@ -767,10 +767,11 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Harga per Liter Berlaku (Rp) *</label>
                   <input
                     type="number"
+                    step="any"
                     required
                     min="1"
                     value={pricePerLiter}
-                    onChange={(e) => setPricePerLiter(parseInt(e.target.value, 10) || 0)}
+                    onChange={(e) => setPricePerLiter(Number(e.target.value) || 0)}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-hidden focus:border-blue-500"
                   />
                 </div>
@@ -782,7 +783,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   <div className="relative">
                     <input
                       type="number"
-                      step="0.01"
+                      step="any"
                       readOnly
                       value={volumeLiters}
                       className="w-full bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 pr-14 text-blue-700 font-mono font-bold focus:outline-hidden cursor-not-allowed"
@@ -800,8 +801,9 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Odometer Sebelumnya (KM)</label>
                   <input
                     type="number"
+                    step="any"
                     value={lastOdo}
-                    onChange={(e) => setLastOdo(parseInt(e.target.value, 10) || 0)}
+                    onChange={(e) => setLastOdo(Number(e.target.value) || 0)}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-hidden focus:border-blue-500"
                   />
                 </div>
@@ -810,9 +812,10 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Odometer Saat Isi BBM (KM) *</label>
                   <input
                     type="number"
+                    step="any"
                     required
                     value={currentOdo}
-                    onChange={(e) => setCurrentOdo(parseInt(e.target.value, 10) || 0)}
+                    onChange={(e) => setCurrentOdo(Number(e.target.value) || 0)}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono font-bold focus:outline-hidden focus:border-blue-500"
                   />
                 </div>
@@ -1008,19 +1011,19 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                       Nominal Pengisian BBM (Rp) *
                     </label>
                     <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
-                      Input Nominal Bulat &rarr; Liter Menyesuaikan Otomatis
+                      Input Nominal Sesuai Struk &rarr; Liter Menyesuaikan Otomatis
                     </span>
                   </div>
                   <input
                     type="number"
-                    step="1000"
+                    step="any"
                     min="0"
                     required
                     value={editFormData.totalCost}
                     onChange={(e) =>
                       setEditFormData({
                         ...editFormData,
-                        totalCost: parseInt(e.target.value, 10) || 0
+                        totalCost: Number(e.target.value) || 0
                       })
                     }
                     className="w-full bg-white border border-emerald-300 rounded-lg px-3 py-2 text-slate-900 font-mono font-bold text-sm focus:outline-hidden focus:border-emerald-600"
@@ -1048,13 +1051,14 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Harga per Liter Berlaku (Rp) *</label>
                   <input
                     type="number"
+                    step="any"
                     required
                     min="1"
                     value={editFormData.pricePerLiter}
                     onChange={(e) =>
                       setEditFormData({
                         ...editFormData,
-                        pricePerLiter: parseInt(e.target.value, 10) || 0
+                        pricePerLiter: Number(e.target.value) || 0
                       })
                     }
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-hidden focus:border-blue-500"
@@ -1068,7 +1072,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   <div className="relative">
                     <input
                       type="number"
-                      step="0.01"
+                      step="any"
                       readOnly
                       value={editVolumeLiters}
                       className="w-full bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 pr-14 text-blue-700 font-mono font-bold focus:outline-hidden cursor-not-allowed"
@@ -1086,8 +1090,9 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Odometer Sebelumnya (KM)</label>
                   <input
                     type="number"
+                    step="any"
                     value={editFormData.lastOdometer}
-                    onChange={(e) => setEditFormData({ ...editFormData, lastOdometer: parseInt(e.target.value, 10) || 0 })}
+                    onChange={(e) => setEditFormData({ ...editFormData, lastOdometer: Number(e.target.value) || 0 })}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-hidden focus:border-blue-500"
                   />
                 </div>
@@ -1096,6 +1101,7 @@ export const FuelLogManager: React.FC<FuelLogManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Odometer Saat Isi BBM (KM) *</label>
                   <input
                     type="number"
+                    step="any"
                     required
                     value={editFormData.odometer}
                     onChange={(e) => setEditFormData({ ...editFormData, odometer: parseInt(e.target.value, 10) || 0 })}

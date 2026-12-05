@@ -1149,7 +1149,7 @@ export const TimesheetManager: React.FC<TimesheetManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Jam Lembur (Jam)</label>
                   <input
                     type="number"
-                    step="0.5"
+                    step="any"
                     value={overtimeHours}
                     onChange={(e) => setOvertimeHours(parseFloat(e.target.value) || 0)}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-hidden focus:border-blue-500"
@@ -1396,7 +1396,7 @@ export const TimesheetManager: React.FC<TimesheetManagerProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Jam Lembur</label>
                   <input
                     type="number"
-                    step="0.5"
+                    step="any"
                     value={editFormData.overtimeHours}
                     onChange={(e) => setEditFormData({ ...editFormData, overtimeHours: parseFloat(e.target.value) || 0 })}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-hidden focus:border-blue-500"

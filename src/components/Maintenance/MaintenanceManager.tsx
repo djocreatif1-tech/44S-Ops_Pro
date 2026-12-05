@@ -128,22 +128,21 @@ export const MaintenanceManager: React.FC<MaintenanceManagerProps> = ({
     return matchedDep?.id || safeDeposits[0]?.id || '';
   });
   const [driverName, setDriverName] = useState(safeVehicles[0]?.assignedDriver || safeDrivers[0]?.name || '');
-  const [serviceDate, setServiceDate] = useState('2026-08-21');
+  const [serviceDate, setServiceDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [currentOdo, setCurrentOdo] = useState<number>(safeVehicles[0]?.currentOdometer || 0);
   const [nextServiceOdo, setNextServiceOdo] = useState<number>((safeVehicles[0]?.currentOdometer || 0) + 5000);
-  const [nextServiceDate, setNextServiceDate] = useState('2026-11-21');
+  const [nextServiceDate, setNextServiceDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [serviceType, setServiceType] = useState<ServiceType>('Ganti Oli Mesin & Filter Oli');
-  const [workshopName, setWorkshopName] = useState('Bengkel Sentosa Diesel');
-  const [mechanicName, setMechanicName] = useState('Pak Joko');
-  const [workOrderNumber, setWorkOrderNumber] = useState('WO-2026-' + Date.now().toString().slice(-4));
-  const [laborCost, setLaborCost] = useState<number>(200000);
+  const [workshopName, setWorkshopName] = useState('');
+  const [mechanicName, setMechanicName] = useState('');
+  const [workOrderNumber, setWorkOrderNumber] = useState('WO-' + Date.now().toString().slice(-4));
+  const [laborCost, setLaborCost] = useState<number>(0);
   const [status, setStatus] = useState<'completed' | 'in_progress' | 'scheduled'>('completed');
   const [notes, setNotes] = useState('');
   const [receiptProofUrl, setReceiptProofUrl] = useState('');
 
   const [spareparts, setSpareparts] = useState<SparepartItem[]>([
-    { id: 'SP-1', name: 'Oli Mesin Meditran SX 15W-40', qty: 16, unit: 'Liter', unitPrice: 55000, totalPrice: 880000 },
-    { id: 'SP-2', name: 'Filter Oli Genuine', qty: 1, unit: 'Pcs', unitPrice: 175000, totalPrice: 175000 }
+    { id: 'SP-1', name: '', qty: 1, unit: 'Pcs', unitPrice: 0, totalPrice: 0 }
   ]);
 
   // Form state (Edit)

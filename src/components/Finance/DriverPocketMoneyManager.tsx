@@ -132,23 +132,23 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
     helperName: defaultResolvedDriver.helperName,
     disbursedBy: defaultResolvedCashier,
     vehicleId: safeVehicles[0]?.id || '',
-    originLocation: 'Quarry Rumpin, Bogor',
-    destinationLocation: 'Batching Plant Puri Indah, Jakbar',
-    driverAllowance: 250000,
-    helperAllowance: 100000,
+    originLocation: '',
+    destinationLocation: '',
+    driverAllowance: 0,
+    helperAllowance: 0,
     fuelAllowance: 0,
-    tollAllowance: 175000,
-    loadingUnloadingCost: 50000,
-    parkingAndWeighCost: 25000,
-    emergencyFund: 50000,
-    totalGiven: 650000,
+    tollAllowance: 0,
+    loadingUnloadingCost: 0,
+    parkingAndWeighCost: 0,
+    emergencyFund: 0,
+    totalGiven: 0,
     actualExpense: 0,
-    remainingBalance: 650000,
+    remainingBalance: 0,
     status: 'disbursed',
     accountId: safeAccounts[0]?.id || '',
     paymentMethod: 'Cash / Uang Kas',
-    notes: 'Pencairan uang saku & sangu perjalanan armada.',
-    receiptProofUrl: SAMPLE_RECEIPT_IMAGE
+    notes: '',
+    receiptProofUrl: ''
   });
 
   // Settle Form State
@@ -256,7 +256,7 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
   const totalFiltered = filteredFlows.length;
   const paginatedFlows = filteredFlows.slice((currentPage - 1) * pageSize, currentPage * pageSize);
 
-  // Recalculate Total Given
+  // Recalculate Total Given (Murni bersumber dari rincian inputan transaksi, tanpa angka dummy tersembunyi)
   const calculateTotalGiven = (current: Partial<DriverPocketCashFlow>) => {
     return (
       (Number(current.driverAllowance) || 0) +
@@ -264,8 +264,7 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
       (Number(current.fuelAllowance) || 0) +
       (Number(current.tollAllowance) || 0) +
       (Number(current.loadingUnloadingCost) || 0) +
-      (Number(current.parkingAndWeighCost) || 0) +
-      (Number(current.emergencyFund) || 0)
+      (Number(current.parkingAndWeighCost) || 0)
     );
   };
 
@@ -295,23 +294,23 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
       helperName: resolvedDrv.helperName,
       disbursedBy: resolvedCashier,
       vehicleId: initialVeh?.id || '',
-      originLocation: 'Pool Utama',
-      destinationLocation: 'Lokasi Klien',
-      driverAllowance: 250000,
-      helperAllowance: 80000,
+      originLocation: '',
+      destinationLocation: '',
+      driverAllowance: 0,
+      helperAllowance: 0,
       fuelAllowance: 0,
-      tollAllowance: 150000,
-      loadingUnloadingCost: 50000,
-      parkingAndWeighCost: 25000,
-      emergencyFund: 50000,
-      totalGiven: 605000,
+      tollAllowance: 0,
+      loadingUnloadingCost: 0,
+      parkingAndWeighCost: 0,
+      emergencyFund: 0,
+      totalGiven: 0,
       actualExpense: 0,
-      remainingBalance: 605000,
+      remainingBalance: 0,
       status: 'disbursed',
       accountId: matchedDefaultSource?.id || safeAccounts[0]?.id || '',
       paymentMethod: 'Cash / Uang Kas',
-      notes: 'Pencairan uang saku & uang jalan supir.',
-      receiptProofUrl: SAMPLE_RECEIPT_IMAGE
+      notes: '',
+      receiptProofUrl: ''
     };
     setFormData(def);
     setModalCompanyFilter('all');
@@ -1168,7 +1167,8 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
                     </label>
                     <input
                       type="number"
-                      step="10000"
+                      step="any"
+                      min="0"
                       value={formData.driverAllowance}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
@@ -1185,7 +1185,8 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
                     </label>
                     <input
                       type="number"
-                      step="10000"
+                      step="any"
+                      min="0"
                       value={formData.helperAllowance}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
@@ -1202,7 +1203,8 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
                     </label>
                     <input
                       type="number"
-                      step="10000"
+                      step="any"
+                      min="0"
                       value={formData.tollAllowance}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
@@ -1219,7 +1221,8 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
                     </label>
                     <input
                       type="number"
-                      step="10000"
+                      step="any"
+                      min="0"
                       value={formData.fuelAllowance}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
@@ -1236,7 +1239,8 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
                     </label>
                     <input
                       type="number"
-                      step="5000"
+                      step="any"
+                      min="0"
                       value={formData.parkingAndWeighCost}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
@@ -1253,7 +1257,8 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
                     </label>
                     <input
                       type="number"
-                      step="10000"
+                      step="any"
+                      min="0"
                       value={formData.loadingUnloadingCost}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
@@ -1546,7 +1551,7 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
                 <input
                   type="number"
                   min="0"
-                  step="5000"
+                  step="any"
                   required
                   value={settleActualExpense}
                   onChange={(e) => setSettleActualExpense(Number(e.target.value) || 0)}

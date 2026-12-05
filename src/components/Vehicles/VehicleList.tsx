@@ -1035,9 +1035,9 @@ export const VehicleList: React.FC<VehicleListProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Target Efisiensi Solar (Km/L)</label>
                   <input
                     type="number"
-                    step="0.1"
+                    step="any"
                     value={formData.targetKmPerLiter}
-                    onChange={(e) => setFormData({ ...formData, targetKmPerLiter: parseFloat(e.target.value) || 5 })}
+                    onChange={(e) => setFormData({ ...formData, targetKmPerLiter: parseFloat(e.target.value) || 0 })}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-hidden focus:border-blue-500"
                   />
                 </div>
@@ -1046,7 +1046,7 @@ export const VehicleList: React.FC<VehicleListProps> = ({
                   <label className="text-slate-700 font-semibold block mb-1">Kapasitas Muatan (Ton)</label>
                   <input
                     type="number"
-                    step="0.1"
+                    step="any"
                     value={formData.capacityTon}
                     onChange={(e) => setFormData({ ...formData, capacityTon: parseFloat(e.target.value) || 0 })}
                     className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-hidden focus:border-blue-500"

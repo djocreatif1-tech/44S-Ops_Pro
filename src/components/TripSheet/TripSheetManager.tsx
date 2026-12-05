@@ -125,31 +125,31 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
     driverNip: safeDrivers[0]?.nip || '',
     driverPhone: safeDrivers[0]?.phone || safeVehicles[0]?.driverPhone || '',
     helperName: safeDrivers[0]?.helperName || '',
-    dispatcherName: 'Budi Santoso, S.T.',
-    clientCompany: 'PT Sumber Makmur Mineral',
-    recipientCompany: 'Site Proyek Pantura',
-    originLocation: 'Pool Utama Jakarta',
-    destinationLocation: 'Kawasan Industri Cikarang',
-    cargoDescription: 'Muatan Kargo Palet Standard',
-    cargoTonnageTon: 15,
-    cargoQuantity: '20 Palet',
+    dispatcherName: '',
+    clientCompany: '',
+    recipientCompany: '',
+    originLocation: '',
+    destinationLocation: '',
+    cargoDescription: '',
+    cargoTonnageTon: 0,
+    cargoQuantity: '',
     startOdometer: safeVehicles[0]?.currentOdometer || 0,
-    endOdometer: (safeVehicles[0]?.currentOdometer || 0) + 150,
-    totalDistanceKm: 150,
+    endOdometer: safeVehicles[0]?.currentOdometer || 0,
+    totalDistanceKm: 0,
     status: 'scheduled',
-    driverPocketMoney: 250000,
-    helperPocketMoney: 100000,
+    driverPocketMoney: 0,
+    helperPocketMoney: 0,
     fuelBudget: 0,
-    tollBudget: 150000,
-    otherTripBudget: 50000,
-    totalPocketDisbursed: 550000,
+    tollBudget: 0,
+    otherTripBudget: 0,
+    totalPocketDisbursed: 0,
     actualTripExpense: 0,
-    pocketRemainingBalance: 550000,
+    pocketRemainingBalance: 0,
     pocketSettlementStatus: 'disbursed',
     companyId: safeDeposits[0]?.id || '',
     companyName: safeDeposits[0]?.companyName || '',
     pocketAccountId: safeDeposits[0]?.id || safeAccounts[0]?.id || '',
-    notes: 'Surat jalan resmi keberangkatan armada.'
+    notes: ''
   });
 
   // Calculate Total Uang Saku Form
@@ -216,35 +216,35 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
       estimatedArrivalDate: new Date().toISOString().slice(0, 10),
       vehicleId: v?.id || '',
       driverId: d?.id || '',
-      driverName: d?.name || v?.assignedDriver || 'Supir Armada',
+      driverName: d?.name || v?.assignedDriver || '',
       driverNip: d?.nip || '',
       driverPhone: d?.phone || v?.driverPhone || '',
       helperName: d?.helperName || '',
-      dispatcherName: 'Budi Santoso, S.T.',
-      clientCompany: matchedDep?.companyName || v?.ownerCompany || 'PT Sumber Makmur Mineral',
-      recipientCompany: 'Pusat Distribusi Site',
-      originLocation: 'Pool Utama Cikarang',
-      destinationLocation: 'Kawasan Industri Jababeka',
-      cargoDescription: 'Material Konstruksi / Pasir Cor',
-      cargoTonnageTon: v?.capacityTon || 20,
-      cargoQuantity: '1 Ritase Penuh',
-      startOdometer: v?.currentOdometer || 50000,
-      endOdometer: (v?.currentOdometer || 50000) + 120,
-      totalDistanceKm: 120,
+      dispatcherName: '',
+      clientCompany: matchedDep?.companyName || v?.ownerCompany || '',
+      recipientCompany: '',
+      originLocation: '',
+      destinationLocation: '',
+      cargoDescription: '',
+      cargoTonnageTon: v?.capacityTon || 0,
+      cargoQuantity: '',
+      startOdometer: v?.currentOdometer || 0,
+      endOdometer: v?.currentOdometer || 0,
+      totalDistanceKm: 0,
       status: 'scheduled',
-      driverPocketMoney: 250000,
-      helperPocketMoney: 80000,
+      driverPocketMoney: 0,
+      helperPocketMoney: 0,
       fuelBudget: 0,
-      tollBudget: 150000,
-      otherTripBudget: 50000,
-      totalPocketDisbursed: 530000,
+      tollBudget: 0,
+      otherTripBudget: 0,
+      totalPocketDisbursed: 0,
       actualTripExpense: 0,
-      pocketRemainingBalance: 530000,
+      pocketRemainingBalance: 0,
       pocketSettlementStatus: 'disbursed',
       companyId: matchedDep?.id || '',
       companyName: matchedDep?.companyName || '',
       pocketAccountId: matchedDep?.id || safeAccounts[0]?.id || '',
-      notes: 'Harap periksa kelengkapan terpal dan APAR sebelum berangkat.'
+      notes: ''
     };
 
     setFormData(initialData);
@@ -1123,7 +1123,8 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
                   </label>
                   <input
                     type="number"
-                    step="0.5"
+                    step="any"
+                    min="0"
                     required
                     value={formData.cargoTonnageTon}
                     onChange={(e) => setFormData({ ...formData, cargoTonnageTon: Number(e.target.value) || 0 })}
@@ -1153,6 +1154,7 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
                   </label>
                   <input
                     type="number"
+                    step="any"
                     value={formData.startOdometer}
                     onChange={(e) => {
                       const start = Number(e.target.value) || 0;
@@ -1169,6 +1171,7 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
                   </label>
                   <input
                     type="number"
+                    step="any"
                     value={formData.endOdometer}
                     onChange={(e) => {
                       const end = Number(e.target.value) || 0;
@@ -1203,14 +1206,15 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
                   </span>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                   <div>
                     <label className="block text-[10px] font-semibold text-emerald-900 mb-0.5">
                       Uang Makan / Saku Supir
                     </label>
                     <input
                       type="number"
-                      step="10000"
+                      step="any"
+                      min="0"
                       value={formData.driverPocketMoney}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
@@ -1227,7 +1231,8 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
                     </label>
                     <input
                       type="number"
-                      step="10000"
+                      step="any"
+                      min="0"
                       value={formData.helperPocketMoney}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
@@ -1244,7 +1249,8 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
                     </label>
                     <input
                       type="number"
-                      step="10000"
+                      step="any"
+                      min="0"
                       value={formData.tollBudget}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
@@ -1257,11 +1263,30 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
 
                   <div>
                     <label className="block text-[10px] font-semibold text-emerald-900 mb-0.5">
+                      BBM Solar Tambahan
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={formData.fuelBudget}
+                      onChange={(e) => {
+                        const val = Number(e.target.value) || 0;
+                        const next = { ...formData, fuelBudget: val };
+                        setFormData({ ...next, totalPocketDisbursed: calcFormPocket(next) });
+                      }}
+                      className="w-full px-2.5 py-1.5 text-xs border border-emerald-200 rounded-lg bg-white font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-semibold text-emerald-900 mb-0.5">
                       Parkir &amp; Timbangan
                     </label>
                     <input
                       type="number"
-                      step="5000"
+                      step="any"
+                      min="0"
                       value={formData.otherTripBudget}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
