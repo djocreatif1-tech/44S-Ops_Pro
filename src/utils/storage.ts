@@ -32,6 +32,7 @@ import {
 import { compressImageDataUrl, isBrokenAttachmentRef } from './imageCompressor';
 
 import {
+  DUMMY_RECORD_IDS,
   INITIAL_VEHICLES,
   INITIAL_TAX_RECORDS,
   INITIAL_FUEL_LOGS,
@@ -58,8 +59,7 @@ import {
   INITIAL_DEPOSIT_TOPUP_RECORDS,
   INITIAL_DEPOSIT_REQUESTS,
   INITIAL_SPAREPART_INVENTORY,
-  INITIAL_SPAREPART_MOVEMENTS,
-  DUMMY_RECORD_IDS
+  INITIAL_SPAREPART_MOVEMENTS
 } from '../data/initialData';
 
 const STORAGE_KEYS = {
@@ -416,30 +416,49 @@ export function normalizeSingleRecord(raw: any, index: number, prefix = 'REC'): 
   return merged;
 }
 
-export const DELETED_IDS_STORAGE_KEY = 'fleetops_deleted_ids_v1';
+export const DELETED_IDS_STORAGE_KEY = 'fleetops_deleted_tombstones_v2';
+const DELETED_TOMBSTONE_TTL_MS = 3 * 60 * 1000; // 3 minutes TTL to guard in-flight async deletes without permanently hiding Spreadsheet records
+
+function readActiveTombstoneMap(): Record<string, number> {
+  try {
+    // Clear legacy permanent deleted IDs key so it never blocks existing Spreadsheet records
+    localStorage.removeItem('fleetops_deleted_ids_v1');
+    const raw = localStorage.getItem(DELETED_IDS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const now = Date.now();
+    const active: Record<string, number> = {};
+    let expiredFound = false;
+    for (const [id, ts] of Object.entries(parsed)) {
+      const cleanId = String(id || '').trim();
+      const numTs = Number(ts);
+      if (cleanId && Number.isFinite(numTs) && now - numTs < DELETED_TOMBSTONE_TTL_MS) {
+        active[cleanId] = numTs;
+      } else {
+        expiredFound = true;
+      }
+    }
+    if (expiredFound) {
+      localStorage.setItem(DELETED_IDS_STORAGE_KEY, JSON.stringify(active));
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
 
 export function getDeletedRecordIds(): Set<string> {
-  try {
-    const raw = localStorage.getItem(DELETED_IDS_STORAGE_KEY);
-    if (!raw) return new Set<string>();
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return new Set<string>(parsed.map((id) => String(id).trim()).filter(Boolean));
-    }
-    return new Set<string>();
-  } catch {
-    return new Set<string>();
-  }
+  return new Set<string>(Object.keys(readActiveTombstoneMap()));
 }
 
 export function markRecordDeleted(id: string) {
   try {
     const cleanId = String(id || '').trim();
     if (!cleanId) return;
-    const set = getDeletedRecordIds();
-    set.add(cleanId);
-    const arr = Array.from(set).slice(-1500);
-    localStorage.setItem(DELETED_IDS_STORAGE_KEY, JSON.stringify(arr));
+    const map = readActiveTombstoneMap();
+    map[cleanId] = Date.now();
+    localStorage.setItem(DELETED_IDS_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // ignore storage errors
   }
@@ -449,14 +468,49 @@ export function unmarkRecordDeleted(id: string) {
   try {
     const cleanId = String(id || '').trim();
     if (!cleanId) return;
-    const set = getDeletedRecordIds();
-    if (set.has(cleanId)) {
-      set.delete(cleanId);
-      localStorage.setItem(DELETED_IDS_STORAGE_KEY, JSON.stringify(Array.from(set)));
+    const map = readActiveTombstoneMap();
+    if (map[cleanId] !== undefined) {
+      delete map[cleanId];
+      localStorage.setItem(DELETED_IDS_STORAGE_KEY, JSON.stringify(map));
     }
   } catch {
     // ignore storage errors
   }
+}
+
+const DUMMY_ID_SET = new Set<string>(DUMMY_RECORD_IDS.map((id) => id.trim()));
+const DUMMY_PLATES_SET = new Set<string>([
+  'B 9482 TDE',
+  'B 9812 UXA',
+  'D 8841 ABG',
+  'B 1409 PYX',
+  'B 2391 POK',
+  'B 7710 KLM'
+]);
+
+export function isDummyRecord(item: any): boolean {
+  if (!item || typeof item !== 'object') return false;
+  const rawId = String(
+    item.id ||
+      item['ID Unit'] ||
+      item['ID Pajak'] ||
+      item['ID Log'] ||
+      item['ID Transaksi'] ||
+      item['ID Timesheet'] ||
+      item['ID Servis'] ||
+      item['ID Supir'] ||
+      item['ID Akun'] ||
+      item['ID Mutasi'] ||
+      ''
+  ).trim();
+  if (rawId && (DUMMY_ID_SET.has(rawId) || rawId.startsWith('__SYS_MASTER_SYNC_'))) {
+    return true;
+  }
+  const plate = String(item.nopol || item.plateNumber || item['No. Polisi'] || '').trim().toUpperCase();
+  if (plate && DUMMY_PLATES_SET.has(plate)) {
+    return true;
+  }
+  return false;
 }
 
 export function stripDummyRecords<T>(items: T[], prefix = 'REC'): T[] {
@@ -466,20 +520,11 @@ export function stripDummyRecords<T>(items: T[], prefix = 'REC'): T[] {
   const isVehiclePrefix = prefix === 'VH' || prefix === 'VEHI';
 
   items.forEach((rawItem: any, idx: number) => {
-    if (rawItem && typeof rawItem.id === 'string') {
-      const rawId = rawItem.id.trim();
-      if (rawId.startsWith('__SYS_MASTER_SYNC_') || DUMMY_RECORD_IDS.includes(rawId)) {
-        return;
-      }
+    if (isDummyRecord(rawItem)) {
+      return;
     }
     const norm = normalizeSingleRecord(rawItem, idx, prefix);
-    if (!norm) return;
-    if (typeof norm.id === 'string') {
-      const normId = norm.id.trim();
-      if (normId.startsWith('__SYS_MASTER_SYNC_') || DUMMY_RECORD_IDS.includes(normId)) {
-        return;
-      }
-    }
+    if (!norm || isDummyRecord(norm)) return;
 
     // Eliminate corrupted ghost vehicle rows that have neither plate number nor brand
     if (isVehiclePrefix) {
@@ -500,6 +545,9 @@ export function stripDummyRecords<T>(items: T[], prefix = 'REC'): T[] {
       }
       norm.id = finalId;
     }
+    if (DUMMY_ID_SET.has(finalId)) {
+      return;
+    }
     seenIds.add(finalId);
     result.push(norm as T);
   });
@@ -507,11 +555,101 @@ export function stripDummyRecords<T>(items: T[], prefix = 'REC'): T[] {
   return result;
 }
 
+export const PENDING_MUTATIONS_KEY = 'fleetops_pending_mutations_v2';
+const PENDING_MUTATION_TTL_MS = 2 * 60 * 1000; // 2 minutes TTL for in-flight mutations
+
+export interface PendingMutationEntry {
+  id: string;
+  action: 'upsert' | 'delete';
+  updatedAt: string;
+  timestampMs: number;
+}
+
+export function stampRecordTimestamps<T extends Record<string, any>>(record: T, isCreate = false): T {
+  if (!record || typeof record !== 'object') return record;
+  const nowIso = new Date().toISOString();
+  const copy: any = { ...record };
+  if (!copy.id || String(copy.id).trim() === '') {
+    copy.id = `REC-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  } else {
+    copy.id = String(copy.id).trim();
+  }
+  const existingCreated = copy.createdAt || copy.CreatedAt;
+  const createdVal = isCreate || !existingCreated ? nowIso : existingCreated;
+  copy.createdAt = createdVal;
+  copy.CreatedAt = createdVal;
+  copy.updatedAt = nowIso;
+  copy.UpdatedAt = nowIso;
+  return copy as T;
+}
+
+export function getPendingMutationsMap(): Record<string, PendingMutationEntry> {
+  try {
+    const raw = localStorage.getItem(PENDING_MUTATIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const now = Date.now();
+    const active: Record<string, PendingMutationEntry> = {};
+    let changed = false;
+    for (const [id, entry] of Object.entries(parsed as Record<string, PendingMutationEntry>)) {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        !DUMMY_ID_SET.has(id) &&
+        now - Number(entry.timestampMs || 0) < PENDING_MUTATION_TTL_MS
+      ) {
+        active[id] = entry;
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) {
+      localStorage.setItem(PENDING_MUTATIONS_KEY, JSON.stringify(active));
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
+
+export function registerPendingMutation(id: string, action: 'upsert' | 'delete', updatedAt?: string) {
+  try {
+    const cleanId = String(id || '').trim();
+    if (!cleanId || DUMMY_ID_SET.has(cleanId)) return;
+    const map = getPendingMutationsMap();
+    map[cleanId] = {
+      id: cleanId,
+      action,
+      updatedAt: updatedAt || new Date().toISOString(),
+      timestampMs: Date.now()
+    };
+    localStorage.setItem(PENDING_MUTATIONS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearPendingMutation(id: string) {
+  try {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return;
+    const map = getPendingMutationsMap();
+    if (map[cleanId] !== undefined) {
+      delete map[cleanId];
+      localStorage.setItem(PENDING_MUTATIONS_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 /**
- * Non-destructive merge between local records and cloud (Google Spreadsheet) records.
- * - Preserves all local records that are not yet in the cloud spreadsheet (and returns them in unsyncedLocal so they can be pushed automatically).
- * - Filters out any record IDs explicitly deleted by the user.
- * - Ensures local data entered by the user is NEVER lost during refresh, update, or background polling.
+ * Server-Authoritative Merge between centralized Google Spreadsheet records (cloudItems)
+ * and local cache (localItems).
+ * - Google Spreadsheet (cloudItems) is the Single Source of Truth across all users (User A, User B, etc.).
+ * - LocalStorage is NEVER allowed to resurrect dummy or deleted records when an update is published.
+ * - Only non-dummy records with an active in-flight entry in PENDING_MUTATIONS_KEY (within 2 min TTL) are kept as unsyncedLocal.
  */
 export function mergeLocalWithCloudArray<T extends { id: string }>(
   localItems: T[],
@@ -519,18 +657,25 @@ export function mergeLocalWithCloudArray<T extends { id: string }>(
   prefix = 'REC'
 ): { merged: T[]; unsyncedLocal: T[] } {
   const deletedSet = getDeletedRecordIds();
+  const pendingMap = getPendingMutationsMap();
+
   const cleanLocal = stripDummyRecords<T>(Array.isArray(localItems) ? localItems : [], prefix).filter(
-    (item) => !deletedSet.has(String(item.id || '').trim())
+    (item) => !deletedSet.has(String(item.id || '').trim()) && !isDummyRecord(item)
   );
   const cleanCloud = stripDummyRecords<T>(Array.isArray(cloudItems) ? cloudItems : [], prefix).filter(
-    (item) => !deletedSet.has(String(item.id || '').trim())
+    (item) => !deletedSet.has(String(item.id || '').trim()) && !isDummyRecord(item)
   );
 
-  // If cloud sheet is empty, keep all local items and mark all of them as unsyncedLocal to push to spreadsheet
+  // If cloud sheet is empty, only keep local items that are actively pending in-flight (or static dropdown presets PM/SRV/USR)
   if (cleanCloud.length === 0) {
+    const activePendingLocal = cleanLocal.filter((lItem) => {
+      const lid = String(lItem.id || '').trim();
+      return Boolean(pendingMap[lid] && pendingMap[lid].action === 'upsert' && !isDummyRecord(lItem));
+    });
+    const isSystemPresetPrefix = prefix === 'PM' || prefix === 'SRV' || prefix === 'USR';
     return {
-      merged: cleanLocal,
-      unsyncedLocal: cleanLocal
+      merged: activePendingLocal.length > 0 ? activePendingLocal : (isSystemPresetPrefix ? cleanLocal : []),
+      unsyncedLocal: activePendingLocal
     };
   }
 
@@ -554,61 +699,51 @@ export function mergeLocalWithCloudArray<T extends { id: string }>(
   const mergedList: T[] = [];
   const addedIds = new Set<string>();
 
-  // 1. Add all local items that are not in cloud yet at the top so user's newly added local items stay visible & get synced
+  // 1. Only retain local items not yet in cloud if they have an active in-flight pending mutation and are not dummy
   for (const lItem of cleanLocal) {
     const lid = String(lItem.id || '').trim();
-    if (!lid || addedIds.has(lid)) continue;
-    // Skip synthetic row fallback IDs if cloud already has real records
-    if (/^[A-Z]+-ROW-\d+$/i.test(lid) && cleanCloud.length > 0 && !cloudMap.has(lid)) {
-      continue;
-    }
-    if (!cloudMap.has(lid)) {
+    if (!lid || addedIds.has(lid) || isDummyRecord(lItem)) continue;
+    const pendingEntry = pendingMap[lid];
+    if (!cloudMap.has(lid) && pendingEntry && pendingEntry.action === 'upsert') {
       mergedList.push(lItem);
       unsyncedLocal.push(lItem);
       addedIds.add(lid);
     }
   }
 
-  // 2. Add all cloud items, enriched with any non-empty local fields (and heal any stripped receipt URLs)
+  // 2. Add all authoritative cloud items from the primary Google Spreadsheet
   const attachmentKeys = ['receiptProofUrl', 'attachmentUrl', 'photoUrl', 'ktpPhotoUrl', 'simPhotoUrl'];
   for (const cItem of cleanCloud) {
     const cid = String(cItem.id || '').trim();
-    if (!cid || addedIds.has(cid)) continue;
+    if (!cid || addedIds.has(cid) || isDummyRecord(cItem)) continue;
     const matchingLocal = localMap.get(cid);
+    const pendingEntry = pendingMap[cid];
+
+    if (matchingLocal && pendingEntry && pendingEntry.action === 'upsert') {
+      const localTs = String((matchingLocal as any).updatedAt || (matchingLocal as any).UpdatedAt || '');
+      const cloudTs = String((cItem as any).updatedAt || (cItem as any).UpdatedAt || '');
+      if (!cloudTs || localTs >= cloudTs) {
+        mergedList.push({ ...cItem, ...matchingLocal });
+        unsyncedLocal.push(matchingLocal);
+        addedIds.add(cid);
+        continue;
+      }
+    }
+
     if (matchingLocal) {
-      const combined: Record<string, any> = { ...matchingLocal, ...cItem };
-      let healedReceiptFromLocal = false;
-
-      // Preserve local fields if cloud returned empty, placeholder '-', or a legacy stripped [COMPRESSED_ATTACHMENT_REF:...]
-      for (const [k, lVal] of Object.entries(matchingLocal)) {
+      const combined: Record<string, any> = { ...cItem };
+      for (const k of attachmentKeys) {
         const cVal = (cItem as any)[k];
+        const lVal = (matchingLocal as any)[k];
         const isCloudBrokenAttachment =
-          attachmentKeys.includes(k) &&
-          (cVal === undefined || cVal === null || cVal === '' || isBrokenAttachmentRef(String(cVal)));
+          cVal === undefined || cVal === null || cVal === '' || isBrokenAttachmentRef(String(cVal));
         const isLocalValidAttachment =
-          attachmentKeys.includes(k) &&
-          typeof lVal === 'string' &&
-          lVal.length > 20 &&
-          !isBrokenAttachmentRef(lVal);
-
+          typeof lVal === 'string' && lVal.length > 20 && !isBrokenAttachmentRef(lVal);
         if (isCloudBrokenAttachment && isLocalValidAttachment) {
-          combined[k] = lVal;
-          healedReceiptFromLocal = true;
-        } else if (
-          (cVal === undefined || cVal === null || cVal === '' || cVal === '-') &&
-          lVal !== undefined &&
-          lVal !== null &&
-          lVal !== '' &&
-          lVal !== '-'
-        ) {
           combined[k] = lVal;
         }
       }
-
       mergedList.push(combined as T);
-      if (healedReceiptFromLocal) {
-        unsyncedLocal.push(combined as T);
-      }
     } else {
       mergedList.push(cItem);
     }
@@ -622,27 +757,76 @@ export function mergeLocalWithCloudArray<T extends { id: string }>(
 }
 
 function readStoredArray<T>(key: string, fallback: T[]): T[] {
+  const prefix = key.replace('fleetops_', '').replace('_v1', '').slice(0, 4).toUpperCase() || 'REC';
+  const backupKey = `${key}_backup_vault`;
+  const deletedSet = getDeletedRecordIds();
+
   try {
     const raw = localStorage.getItem(key);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      const prefix = key.replace('fleetops_', '').replace('_v1', '').slice(0, 4).toUpperCase() || 'REC';
-      const normalized = stripDummyRecords<T>(parsed, prefix);
-      return normalized;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const normalized = stripDummyRecords<T>(parsed, prefix).filter(
+          (item: any) => !deletedSet.has(String(item?.id || '').trim())
+        );
+        // If dummy records were scrubbed out, immediately persist the clean array to both primary and backup keys
+        if (normalized.length !== parsed.length) {
+          try {
+            localStorage.setItem(key, JSON.stringify(normalized));
+            localStorage.setItem(backupKey, JSON.stringify(normalized));
+          } catch {
+            // ignore quota errors
+          }
+        }
+        return normalized;
+      }
     }
-    localStorage.setItem(key, JSON.stringify(fallback));
+
+    // Only check backup vault if primary key was completely absent (not when primary key was legitimately [])
+    const backupRaw = localStorage.getItem(backupKey);
+    if (backupRaw) {
+      const parsedBackup = JSON.parse(backupRaw);
+      if (Array.isArray(parsedBackup)) {
+        const recovered = stripDummyRecords<T>(parsedBackup, prefix).filter(
+          (item: any) => !deletedSet.has(String(item?.id || '').trim())
+        );
+        localStorage.setItem(key, JSON.stringify(recovered));
+        localStorage.setItem(backupKey, JSON.stringify(recovered));
+        return recovered;
+      }
+    }
+
     return fallback;
   } catch {
     return fallback;
   }
 }
 
+const lastWrittenSignatureMap = new Map<string, string>();
+
 function writeStoredArray<T>(key: string, data: T[]) {
   if (!Array.isArray(data)) return;
   const prefix = key.replace('fleetops_', '').replace('_v1', '').slice(0, 4).toUpperCase() || 'REC';
+  const backupKey = `${key}_backup_vault`;
   const normalized = stripDummyRecords<T>(data, prefix);
-  localStorage.setItem(key, JSON.stringify(normalized));
+
+  // Fast signature check to skip redundant JSON.stringify + localStorage writes when array hasn't changed
+  const quickSig = `${normalized.length}:${normalized
+    .slice(0, 15)
+    .map((x: any) => `${x?.id || ''}_${x?.updatedAt || x?.UpdatedAt || x?.amount || x?.totalCost || x?.currentBalance || ''}`)
+    .join('|')}`;
+  if (lastWrittenSignatureMap.get(key) === quickSig && localStorage.getItem(key) !== null) {
+    return;
+  }
+  lastWrittenSignatureMap.set(key, quickSig);
+
+  const serialized = JSON.stringify(normalized);
+  try {
+    localStorage.setItem(key, serialized);
+    localStorage.setItem(backupKey, serialized);
+  } catch {
+    // ignore quota errors
+  }
 }
 
 import { normalizeAllowedModules } from './permissions';
@@ -885,22 +1069,21 @@ export const saveStoredDrivers = (data: Driver[]) => {
   writeStoredArray(STORAGE_KEYS.DRIVERS, data);
 };
 
+export function isValidGasWebAppUrl(url?: string | null): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  return (
+    trimmed.startsWith('https://script.google.com/macros/s/') ||
+    trimmed.startsWith('https://script.googleusercontent.com/macros/')
+  );
+}
+
 export const getStoredConfig = (): GoogleSheetsConfig => {
   try {
-    const raw = localStorage.getItem(STORAGE_KEYS.CONFIG);
     const envUrl = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_APPS_SCRIPT_URL;
-    
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.webAppUrl === 'string' && parsed.webAppUrl.trim().startsWith('http')) {
-        return {
-          ...DEFAULT_SHEETS_CONFIG,
-          ...parsed,
-          webAppUrl: parsed.webAppUrl.trim(),
-          isConnected: true
-        };
-      }
-    }
+    const defaultCentralUrl = isValidGasWebAppUrl(envUrl)
+      ? envUrl!.trim()
+      : DEFAULT_SHEETS_CONFIG.webAppUrl;
 
     if (isRunningInGAS()) {
       return {
@@ -910,23 +1093,58 @@ export const getStoredConfig = (): GoogleSheetsConfig => {
         autoSync: true
       };
     }
-    
-    if (envUrl && typeof envUrl === 'string' && envUrl.startsWith('http')) {
-      return {
-        ...DEFAULT_SHEETS_CONFIG,
-        webAppUrl: envUrl,
-        isConnected: true
-      };
+
+    const raw = localStorage.getItem(STORAGE_KEYS.CONFIG);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        parsed._centralConfigV2 === true &&
+        isValidGasWebAppUrl(parsed.webAppUrl)
+      ) {
+        return {
+          ...DEFAULT_SHEETS_CONFIG,
+          ...parsed,
+          webAppUrl: parsed.webAppUrl.trim(),
+          isConnected: true
+        };
+      }
     }
-    
-    return DEFAULT_SHEETS_CONFIG;
+
+    const authoritativeConfig: GoogleSheetsConfig & { _centralConfigV2?: boolean } = {
+      ...DEFAULT_SHEETS_CONFIG,
+      webAppUrl: defaultCentralUrl,
+      isConnected: true,
+      autoSync: true,
+      _centralConfigV2: true
+    };
+    localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(authoritativeConfig));
+    return authoritativeConfig;
   } catch {
     return DEFAULT_SHEETS_CONFIG;
   }
 };
 
 export const saveStoredConfig = (config: GoogleSheetsConfig) => {
-  localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(config));
+  const validUrl = isValidGasWebAppUrl(config.webAppUrl)
+    ? config.webAppUrl.trim()
+    : DEFAULT_SHEETS_CONFIG.webAppUrl;
+  const payload = {
+    ...config,
+    webAppUrl: validUrl,
+    _centralConfigV2: true
+  };
+  localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(payload));
+  if (!isRunningInGAS() && typeof window !== 'undefined') {
+    fetch('/api/gas/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        webAppUrl: validUrl,
+        spreadsheetId: config.spreadsheetId || ''
+      })
+    }).catch(() => {});
+  }
 };
 
 export const loadGoogleSheetsConfig = getStoredConfig;
@@ -1135,20 +1353,90 @@ export const resetAllToDefault = () => {
   localStorage.setItem(STORAGE_KEYS.SPAREPART_MOVEMENTS, JSON.stringify(INITIAL_SPAREPART_MOVEMENTS));
 };
 
-// Sync to remote Apps Script Web App or Native GAS HtmlService Runtime
+/**
+ * JSONP fallback helper for direct browser-to-GAS GET calls when /api/gas is not present
+ * Bypasses browser CORS blocks on HTTP 302 redirects without using no-cors.
+ */
+function fetchGasViaJsonp(url: string, timeoutMs = 30000): Promise<any> {
+  return new Promise((resolve, reject) => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      reject(new Error('JSONP hanya tersedia di browser'));
+      return;
+    }
+    const callbackName = `__gasJsonpCb_${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+    const script = document.createElement('script');
+    let settled = false;
+
+    const cleanup = () => {
+      try {
+        delete (window as any)[callbackName];
+      } catch {
+        (window as any)[callbackName] = undefined;
+      }
+      if (script.parentNode) {
+        script.parentNode.removeChild(script);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Timeout saat menghubungi Google Apps Script via JSONP'));
+    }, timeoutMs);
+
+    (window as any)[callbackName] = (data: any) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      resolve(data);
+    };
+
+    script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      reject(new Error('Gagal memuat respons JSONP dari Google Apps Script'));
+    };
+
+    const sep = url.includes('?') ? '&' : '?';
+    script.src = `${url}${sep}callback=${callbackName}`;
+    document.head.appendChild(script);
+  });
+}
+
+/**
+ * Fetches authoritative data from the centralized Google Spreadsheet database.
+ * - Mode 1 (Apps Script HTML Service): Uses google.script.run.runClientApi
+ * - Mode 2 (External Hosting with Backend Gateway): Uses /api/gas (handles HTTP 302 server-side, zero CORS)
+ * - Mode 3 (Static External Hosting Fallback): Uses CORS-compliant fetch with redirect:'follow' + JSONP fallback
+ */
 export const fetchAppDataFromGAS = async (
-  webAppUrl: string
-): Promise<{ success: boolean; data?: any; message?: string }> => {
+  webAppUrl: string,
+  forceRefresh = false,
+  spreadsheetId = ''
+): Promise<{ success: boolean; data?: any; version?: number; spreadsheetId?: string; message?: string }> => {
   if (isRunningInGAS()) {
     return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        resolve({
+          success: false,
+          message: 'Timeout menunggu respons dari Google Apps Script HTML Service.'
+        });
+      }, 30000);
+
       try {
         (window as any).google.script.run
           .withSuccessHandler((res: any) => {
+            clearTimeout(timer);
             if (res && res.status === 'success' && res.data) {
               resolve({
                 success: true,
                 data: res.data,
-                message: 'Data berhasil disinkronkan dari Google Spreadsheet.'
+                spreadsheetId: res.spreadsheetId,
+                message: 'Data berhasil disinkronkan dari Google Spreadsheet utama.'
               });
             } else {
               resolve({
@@ -1158,32 +1446,99 @@ export const fetchAppDataFromGAS = async (
             }
           })
           .withFailureHandler((err: any) => {
+            clearTimeout(timer);
             resolve({
               success: false,
               message: 'Gagal membaca Google Spreadsheet: ' + String(err)
             });
           })
-          .runClientApi({ action: 'getAllData', forceRefresh: true });
+          .runClientApi({ action: 'getAllData', forceRefresh, spreadsheetId });
       } catch (e) {
+        clearTimeout(timer);
         resolve({ success: false, message: String(e) });
       }
     });
   }
 
-  if (!webAppUrl || !webAppUrl.startsWith('http')) {
+  const cfg = getStoredConfig();
+  const effectiveUrl = isValidGasWebAppUrl(webAppUrl)
+    ? webAppUrl.trim()
+    : isValidGasWebAppUrl(cfg.webAppUrl)
+      ? cfg.webAppUrl.trim()
+      : (DEFAULT_SHEETS_CONFIG.webAppUrl || '').trim();
+  const effectiveSpreadsheetId = (spreadsheetId || cfg.spreadsheetId || '').trim();
+
+  // 1. Try Centralized Server API Gateway (/api/gas) on External Hosting (Eliminates HTTP 302 & CORS 100%)
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    const params = new URLSearchParams({
+      action: 'getAllData',
+      forceRefresh: forceRefresh ? '1' : '0',
+      webAppUrl: effectiveUrl,
+      spreadsheetId: effectiveSpreadsheetId,
+      _t: String(Date.now())
+    });
+    const proxyRes = await fetch(`/api/gas?${params.toString()}`, {
+      method: 'GET',
+      headers: { 'Accept': 'application/json' },
+      cache: 'no-store',
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+
+    const contentType = proxyRes.headers.get('content-type') || '';
+    if (proxyRes.ok && contentType.includes('application/json')) {
+      const proxyJson = await proxyRes.json();
+      if (proxyJson && proxyJson.status === 'success' && proxyJson.data) {
+        return {
+          success: true,
+          data: proxyJson.data,
+          version: proxyJson.version,
+          spreadsheetId: proxyJson.spreadsheetId,
+          message: 'Data berhasil disinkronkan dari Google Spreadsheet utama.'
+        };
+      }
+    }
+  } catch {
+    // Fallback to direct GAS communication below if running on static host without /api/gas
+  }
+
+  if (!effectiveUrl || !effectiveUrl.startsWith('http')) {
     return { success: false, message: 'URL Apps Script belum diisi.' };
   }
 
+  // 2. Direct CORS-compliant GET with redirect: 'follow' (No custom headers that trigger OPTIONS preflight)
+  const sep = effectiveUrl.includes('?') ? '&' : '?';
+  const ssQuery = effectiveSpreadsheetId ? `&spreadsheetId=${encodeURIComponent(effectiveSpreadsheetId)}` : '';
+  const directUrl = `${effectiveUrl}${sep}action=getAllData${forceRefresh ? '&nocache=1' : ''}${ssQuery}&_t=${Date.now()}`;
+
   try {
-    const sep = webAppUrl.includes('?') ? '&' : '?';
-    const url = `${webAppUrl}${sep}action=getAllData&nocache=1&_t=${Date.now()}`;
-    const response = await fetch(url, { cache: 'no-store' });
-    const result = await response.json();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 35000);
+    const response = await fetch(directUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const rawText = await response.text();
+    if (!rawText || !rawText.trim()) {
+      throw new Error('Respons server kosong');
+    }
+
+    const result = JSON.parse(rawText);
     if (result && result.status === 'success' && result.data) {
       return {
         success: true,
         data: result.data,
-        message: 'Data berhasil disinkronkan dari Google Spreadsheet.'
+        spreadsheetId: result.spreadsheetId,
+        message: 'Data berhasil disinkronkan dari Google Spreadsheet utama.'
       };
     }
     return {
@@ -1191,6 +1546,21 @@ export const fetchAppDataFromGAS = async (
       message: result?.message || 'Format data Google Sheets tidak sesuai.'
     };
   } catch (err: unknown) {
+    // 3. Automatic JSONP fallback if browser blocked HTTP 302 redirect due to multi-account Google cookies
+    try {
+      const jsonpResult = await fetchGasViaJsonp(directUrl, 30000);
+      if (jsonpResult && jsonpResult.status === 'success' && jsonpResult.data) {
+        return {
+          success: true,
+          data: jsonpResult.data,
+          spreadsheetId: jsonpResult.spreadsheetId,
+          message: 'Data berhasil disinkronkan dari Google Spreadsheet utama.'
+        };
+      }
+    } catch {
+      // fall through to error return
+    }
+
     const errorMsg = err instanceof Error ? err.message : String(err);
     return {
       success: false,
@@ -1224,85 +1594,171 @@ async function compressPayloadImagesDeep(input: any): Promise<any> {
   return input;
 }
 
+/**
+ * Sends a CRUD transaction to the centralized Google Spreadsheet database.
+ * - Never uses mode: 'no-cors'.
+ * - Validates JSON response and returns updated server snapshot when available.
+ */
 export const syncToGoogleAppsScript = async (
   webAppUrl: string,
   action: string,
-  data: unknown
-): Promise<{ success: boolean; message: string }> => {
+  data: unknown,
+  spreadsheetId = ''
+): Promise<{ success: boolean; message: string; data?: any; record?: any; version?: number }> => {
   const optimizedData = await compressPayloadImagesDeep(data);
+  const cfg = getStoredConfig();
+  const effectiveUrl = isValidGasWebAppUrl(webAppUrl)
+    ? webAppUrl.trim()
+    : isValidGasWebAppUrl(cfg.webAppUrl)
+      ? cfg.webAppUrl.trim()
+      : (DEFAULT_SHEETS_CONFIG.webAppUrl || '').trim();
+  const effectiveSpreadsheetId = (spreadsheetId || cfg.spreadsheetId || '').trim();
 
   if (isRunningInGAS()) {
     return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        resolve({
+          success: false,
+          message: 'Timeout menunggu konfirmasi penyimpanan dari Google Apps Script.'
+        });
+      }, 30000);
+
       try {
         (window as any).google.script.run
           .withSuccessHandler((res: any) => {
+            clearTimeout(timer);
             resolve({
               success: !res || res.status === 'success' || res.status === 200,
-              message: res?.message || 'Data berhasil disinkronkan ke Google Spreadsheet!'
+              message: res?.message || 'Data berhasil disinkronkan ke Google Spreadsheet!',
+              data: res?.data,
+              record: res?.record
             });
           })
           .withFailureHandler((err: any) => {
+            clearTimeout(timer);
             resolve({
               success: false,
               message: 'Gagal menyimpan ke Google Spreadsheet: ' + String(err)
             });
           })
-          .runClientApi({ action, payload: optimizedData, data: optimizedData });
+          .runClientApi({
+            action,
+            spreadsheetId: effectiveSpreadsheetId,
+            payload: optimizedData,
+            data: optimizedData
+          });
       } catch (e) {
+        clearTimeout(timer);
         resolve({ success: false, message: String(e) });
       }
     });
   }
 
-  if (!webAppUrl || !webAppUrl.startsWith('http')) {
+  const requestBody = {
+    action,
+    webAppUrl: effectiveUrl,
+    spreadsheetId: effectiveSpreadsheetId,
+    payload: optimizedData,
+    data: optimizedData
+  };
+
+  // 1. Primary Path on External Hosting: Centralized Backend Gateway (/api/gas)
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 35000);
+    const proxyRes = await fetch('/api/gas', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      },
+      body: JSON.stringify(requestBody),
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+
+    const contentType = proxyRes.headers.get('content-type') || '';
+    if (proxyRes.ok && contentType.includes('application/json')) {
+      const result = await proxyRes.json();
+      return {
+        success: result.status === 'success' || result.status === 200,
+        message: result.message || 'Data berhasil disinkronkan ke Google Spreadsheet utama!',
+        data: result.data,
+        record: result.record,
+        version: result.version
+      };
+    }
+  } catch {
+    // Fallback to direct CORS-safe POST if /api/gas is not mounted
+  }
+
+  if (!effectiveUrl || !effectiveUrl.startsWith('http')) {
     return { success: false, message: 'URL Apps Script belum diisi.' };
   }
 
-  const payloadString = JSON.stringify({ action, payload: optimizedData, data: optimizedData });
+  const payloadString = JSON.stringify({
+    action,
+    spreadsheetId: effectiveSpreadsheetId,
+    payload: optimizedData,
+    data: optimizedData
+  });
 
+  // 2. Direct CORS-compliant POST with text/plain;charset=utf-8 and redirect: 'follow' (NO no-cors!)
   try {
-    // Standard POST with text/plain (avoids CORS preflight in Apps Script)
-    const response = await fetch(webAppUrl, {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 35000);
+    const response = await fetch(effectiveUrl, {
       method: 'POST',
+      redirect: 'follow',
       headers: {
-        'Content-Type': 'text/plain;charset=utf-8',
+        'Content-Type': 'text/plain;charset=utf-8'
       },
       body: payloadString,
+      signal: controller.signal
     });
+    clearTimeout(timeoutId);
 
-    try {
-      const result = await response.json();
-      return {
-        success: result.status === 'success' || result.status === 200,
-        message: result.message || 'Data berhasil disinkronkan ke Google Spreadsheet!'
-      };
-    } catch {
-      return {
-        success: true,
-        message: 'Data berhasil terkirim ke Google Apps Script.'
-      };
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
     }
-  } catch (err: unknown) {
-    // If blocked by CORS in browser, fallback to no-cors POST to ensure data reaches Google Apps Script
-    try {
-      await fetch(webAppUrl, {
-        method: 'POST',
-        mode: 'no-cors',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8',
-        },
-        body: payloadString,
-      });
-      return {
-        success: true,
-        message: 'Data berhasil dikirim ke Google Spreadsheet.'
-      };
-    } catch (fallbackErr: unknown) {
-      const errorMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+
+    const rawText = await response.text();
+    if (!rawText || !rawText.trim()) {
       return {
         success: false,
-        message: 'Gagal mengirim ke Google Apps Script: ' + errorMsg
+        message: 'Respons kosong dari server Google Apps Script.'
       };
     }
+
+    const result = JSON.parse(rawText);
+    return {
+      success: result.status === 'success' || result.status === 200,
+      message: result.message || 'Data berhasil disinkronkan ke Google Spreadsheet utama!',
+      data: result.data,
+      record: result.record
+    };
+  } catch (err: unknown) {
+    // 3. If payload is compact (< 1800 chars), try verified GET/JSONP apiMutation endpoint (returns real JSON, never no-cors)
+    if (payloadString.length < 1800) {
+      try {
+        const sep = effectiveUrl.includes('?') ? '&' : '?';
+        const mutUrl = `${effectiveUrl}${sep}action=apiMutation&payload=${encodeURIComponent(payloadString)}&_t=${Date.now()}`;
+        const jsonpRes = await fetchGasViaJsonp(mutUrl, 25000);
+        if (jsonpRes && (jsonpRes.status === 'success' || jsonpRes.status === 200)) {
+          return {
+            success: true,
+            message: jsonpRes.message || 'Data berhasil disinkronkan ke Google Spreadsheet utama!'
+          };
+        }
+      } catch {
+        // fall through to structured error
+      }
+    }
+
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    return {
+      success: false,
+      message: 'Gagal mengirim ke Google Apps Script: ' + errorMsg
+    };
   }
 };

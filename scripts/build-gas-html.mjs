@@ -142,3 +142,32 @@ export function getCompiledGasIndexHtml(): string {
 
 fs.writeFileSync(outTsPath, tsContent, 'utf8');
 console.log(`3. Successfully wrote ${Math.round(fullHtml.length / 1024)} KB full React Index.html into src/utils/gasCompiledHtml.ts!`);
+
+// Step 4: Sync standalone Google Apps Script files from src/utils/gasCodeGenerator.ts
+const gasGenResult = await esbuild.build({
+  entryPoints: [path.join(rootDir, 'src', 'utils', 'gasCodeGenerator.ts')],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  write: false,
+  plugins: [virtualRuntimeStubPlugin]
+});
+const gasGenModUrl = 'data:text/javascript;base64,' + Buffer.from(gasGenResult.outputFiles[0].text, 'utf8').toString('base64');
+const gasGenMod = await import(gasGenModUrl);
+
+if (gasGenMod.GAS_KODE_GS) {
+  const gasDir1 = path.join(rootDir, 'google-apps-script');
+  const gasDir2 = path.join(rootDir, 'apps-script');
+  if (fs.existsSync(gasDir1)) {
+    fs.writeFileSync(path.join(gasDir1, 'Kode.gs'), gasGenMod.GAS_KODE_GS, 'utf8');
+    fs.writeFileSync(path.join(gasDir1, 'Index.html'), fullHtml, 'utf8');
+    if (gasGenMod.GAS_SETUP_GS) {
+      fs.writeFileSync(path.join(gasDir1, 'Setup.gs'), gasGenMod.GAS_SETUP_GS, 'utf8');
+    }
+  }
+  if (fs.existsSync(gasDir2)) {
+    fs.writeFileSync(path.join(gasDir2, 'Kode.gs'), gasGenMod.GAS_KODE_GS, 'utf8');
+  }
+  console.log('4. Synced google-apps-script/Kode.gs, Setup.gs, Index.html, and apps-script/Kode.gs!');
+}
+

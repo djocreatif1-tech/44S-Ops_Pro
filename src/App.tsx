@@ -72,7 +72,10 @@ import {
   stripDummyRecords,
   markRecordDeleted,
   unmarkRecordDeleted,
-  mergeLocalWithCloudArray
+  mergeLocalWithCloudArray,
+  registerPendingMutation,
+  clearPendingMutation,
+  stampRecordTimestamps
 } from './utils/storage';
 import { generateAppNotifications } from './utils/notificationEngine';
 import { formatRupiah } from './utils/formatters';
@@ -186,9 +189,41 @@ export function App() {
   const mutationVersionRef = useRef<number>(0);
   const lastAutoPushTimeRef = useRef<number>(0);
 
+  const hasInitializedLocalRef = useRef<boolean>(false);
+
   const applyCloudData = (d: any) => {
     if (!d || typeof d !== 'object') return;
-    const localCurrent = loadStoredData();
+    const localCurrent: AppStoredData = hasInitializedLocalRef.current
+      ? {
+          vehicles,
+          taxes,
+          fuelLogs,
+          finances,
+          timesheets,
+          maintenance,
+          drivers,
+          accounts,
+          companyDeposits,
+          notifConfig,
+          nonRentalCategories,
+          paymentMethods,
+          serviceTypes,
+          simClasses,
+          userRole,
+          users,
+          activityLogs,
+          equipment: equipmentList,
+          pocketFlows,
+          tripSheets,
+          suppliers,
+          expenseCategories,
+          adminStaff,
+          depositTopUps,
+          depositRequests,
+          sparepartInventory,
+          sparepartMovements
+        }
+      : loadStoredData();
 
     // Extract any fallback master data carrier records stored in auditLogs (for backward compatibility with older GAS deployments)
     const fallbackMasterMap: Record<string, any[]> = {};
@@ -569,10 +604,10 @@ export function App() {
     }
   };
 
-  // Real-time synchronization worker (Google Spreadsheet as Primary Clean Database)
-  const pullFromGas = async (silent = true) => {
+  // Real-time synchronization worker (Google Spreadsheet as Primary Centralized Database)
+  const pullFromGas = async (silent = true, forceRefresh = false) => {
     // Prevent background polling from overwriting optimistic state while an edit/delete is in flight
-    if (silent && pendingMutationsRef.current > 0) return;
+    if (silent && !forceRefresh && pendingMutationsRef.current > 0) return;
 
     const cfg = loadGoogleSheetsConfig();
     const canSync = isRunningInGAS() || (cfg.webAppUrl && cfg.webAppUrl.startsWith('http'));
@@ -580,8 +615,8 @@ export function App() {
     if (!silent) setIsSyncing(true);
     const pullStartVersion = mutationVersionRef.current;
     try {
-      const res = await fetchAppDataFromGAS(cfg.webAppUrl);
-      if (silent && (pendingMutationsRef.current > 0 || mutationVersionRef.current !== pullStartVersion)) {
+      const res = await fetchAppDataFromGAS(cfg.webAppUrl, forceRefresh, cfg.spreadsheetId || '');
+      if (silent && !forceRefresh && (pendingMutationsRef.current > 0 || mutationVersionRef.current !== pullStartVersion)) {
         return;
       }
 
@@ -634,13 +669,34 @@ export function App() {
     if (initial.notifConfig && typeof initial.notifConfig === 'object' && !Array.isArray(initial.notifConfig)) {
       setNotifConfig(initial.notifConfig);
     }
+    hasInitializedLocalRef.current = true;
 
     const cfg = loadGoogleSheetsConfig();
     setGasConfig(cfg);
 
-    // Initial pull from GAS if configured or running natively inside GAS
-    if (isRunningInGAS() || (cfg.webAppUrl && cfg.webAppUrl.startsWith('http'))) {
-      pullFromGas(true);
+    // Sync centralized config from server if hosted externally, then pull authoritative data from Google Spreadsheet
+    if (!isRunningInGAS()) {
+      fetch('/api/gas/config')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((resJson) => {
+          if (resJson && resJson.status === 'success' && resJson.config?.webAppUrl) {
+            const centralCfg: GoogleSheetsConfig = {
+              ...cfg,
+              webAppUrl: resJson.config.webAppUrl,
+              spreadsheetId: resJson.config.spreadsheetId || cfg.spreadsheetId || '',
+              isConnected: true,
+              autoSync: true
+            };
+            setGasConfig(centralCfg);
+            saveGoogleSheetsConfig(centralCfg);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          pullFromGas(true, false);
+        });
+    } else {
+      pullFromGas(true, false);
     }
 
     // Mandatory Login Gate: Always require explicit login when the web address is accessed
@@ -763,26 +819,34 @@ export function App() {
       // BroadcastChannel fallback
     }
 
-    // 2. Window Visibility Change Listener (Lightweight cloud sync only when connected)
+    // 2. Window Visibility & Network Reconnect Listeners
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible' && gasConfig.webAppUrl && gasConfig.isConnected) {
-        pullFromGas(true);
+        pullFromGas(true, false);
+      }
+    };
+
+    const handleOnlineReconnect = () => {
+      if (gasConfig.webAppUrl && gasConfig.isConnected) {
+        pullFromGas(true, true);
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnlineReconnect);
 
-    // 3. Background Real-time Polling Interval (Only when connected, every 45s to save battery & bandwidth)
+    // 3. Background Real-time Polling Interval (Every 20 seconds — within 15–30s multi-user sync target)
     const pollInterval =
       gasConfig.webAppUrl && gasConfig.isConnected
         ? setInterval(() => {
-            pullFromGas(true);
-          }, 45000)
+            pullFromGas(true, false);
+          }, 20000)
         : null;
 
     return () => {
       if (channel) channel.close();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnlineReconnect);
       if (pollInterval) clearInterval(pollInterval);
     };
   }, [gasConfig.webAppUrl, gasConfig.isConnected]);
@@ -926,6 +990,9 @@ export function App() {
     if (!isTabPermitted(syncedSession.userRole, currentTab, normalizedTabs)) {
       setCurrentTab(normalizedTabs[0] || 'dashboard');
     }
+
+    // Immediately pull latest centralized data from Google Spreadsheet on login so User A & User B always see identical live data
+    pullFromGas(true, false);
   };
 
   const handleLogout = () => {
@@ -1015,32 +1082,63 @@ export function App() {
     showToast(`Peran aktif beralih ke: ${getRoleMeta(newRole).title}`, 'info');
   };
 
-  // Push to Google Sheets if configured or running inside GAS
+  // Push to Google Sheets if configured or running inside GAS, then refresh UI from authoritative server state
   const pushToGas = async (action: string, data: unknown) => {
     mutationVersionRef.current += 1;
-    // Automatically track deleted or restored record IDs so local sync never resurrects deleted rows or drops active rows
+    const isDeleteAction = action.toLowerCase().startsWith('delete');
+    const isCreateAction = action.toLowerCase().startsWith('add') || action.toLowerCase().startsWith('save');
+
+    let payloadToSend: any = data;
+    let trackedRecId = '';
+
     if (data && typeof data === 'object' && 'id' in (data as Record<string, unknown>)) {
-      const recId = String((data as Record<string, unknown>).id || '').trim();
-      if (recId) {
-        if (action.toLowerCase().startsWith('delete')) {
-          markRecordDeleted(recId);
-        } else if (action.toLowerCase().startsWith('add') || action.toLowerCase().startsWith('update')) {
-          unmarkRecordDeleted(recId);
+      trackedRecId = String((data as Record<string, unknown>).id || '').trim();
+      if (!isDeleteAction) {
+        payloadToSend = stampRecordTimestamps(data as Record<string, any>, isCreateAction);
+      }
+      if (trackedRecId) {
+        if (isDeleteAction) {
+          markRecordDeleted(trackedRecId);
+          registerPendingMutation(trackedRecId, 'delete');
+        } else if (isCreateAction || action.toLowerCase().startsWith('update')) {
+          unmarkRecordDeleted(trackedRecId);
+          registerPendingMutation(trackedRecId, 'upsert', payloadToSend.updatedAt);
         }
       }
     }
+
     const cfg = loadGoogleSheetsConfig();
     const targetUrl = (gasConfig.webAppUrl || cfg.webAppUrl || '').trim();
+    const targetSpreadsheetId = (gasConfig.spreadsheetId || cfg.spreadsheetId || '').trim();
     if (!isRunningInGAS() && (!targetUrl || !targetUrl.startsWith('http'))) return;
+
     pendingMutationsRef.current += 1;
     try {
-      await syncToGoogleAppsScript(targetUrl, action, data);
+      const res = await syncToGoogleAppsScript(targetUrl, action, payloadToSend, targetSpreadsheetId);
+      if (res.success) {
+        if (trackedRecId) {
+          clearPendingMutation(trackedRecId);
+        }
+        // Immediately update UI from authoritative server state after successful add/edit/delete
+        if (res.data && typeof res.data === 'object') {
+          applyCloudData(res.data);
+          try {
+            if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+              const bc = new BroadcastChannel('fleetops_realtime_sync');
+              bc.postMessage({ type: 'DATA_UPDATED', timestamp: Date.now() });
+              bc.close();
+            }
+          } catch {
+            // ignore
+          }
+        } else {
+          pullFromGas(true, true).catch(() => {});
+        }
+      }
     } catch {
-      // ignore
+      // keep pending mutation in queue so next sync retries
     } finally {
-      setTimeout(() => {
-        pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
-      }, 2000);
+      pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
     }
   };
 
@@ -5285,8 +5383,8 @@ export function App() {
         />
 
         {/* Main Content Area */}
-        <main className="flex-1 overflow-y-auto p-3.5 sm:p-6 lg:p-8 pb-24 lg:pb-8 bg-slate-50">
-          <div className="max-w-7xl mx-auto space-y-6">
+        <main className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-3 sm:p-6 lg:p-8 pb-24 lg:pb-8 bg-slate-50">
+          <div className="max-w-7xl w-full min-w-0 mx-auto space-y-5 sm:space-y-6">
             {/* Collapsible Notification Center toggled by Header Bell (Alarm) Button */}
             {isNotifPanelOpen && (
               <NotificationCenterPanel

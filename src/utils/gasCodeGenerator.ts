@@ -27,8 +27,54 @@ export const GAS_KODE_GS = `/**
  */
 
 var APP_TITLE = '44S Ops_pro - Sistem Manajemen Terpadu Operasional Kendaraan & Rekening Kas';
-var CACHE_KEY_ALL_DATA = '44S_OPS_CLEAN_CACHE_V8';
-var CACHE_TTL_SECONDS = 60;
+var PRIMARY_SPREADSHEET_ID = ''; // Opsional: Isi ID Spreadsheet utama atau otomatis disimpan di ScriptProperties
+var CACHE_KEY_ALL_DATA = '44S_OPS_CLEAN_CACHE_V9';
+var CACHE_TTL_SECONDS = 30;
+var CACHE_MAX_CHUNKS = 6;
+
+/**
+ * KONEKSI DATABASE TERPUSAT TUNGGAL (CENTRALIZED DATABASE CONNECTION)
+ * Seluruh user & perangkat terhubung ke 1 Spreadsheet ID utama melalui SpreadsheetApp.openById()
+ */
+function getPrimarySpreadsheet(explicitSpreadsheetId) {
+  var props = PropertiesService.getScriptProperties();
+  var configuredId = String(
+    explicitSpreadsheetId ||
+    PRIMARY_SPREADSHEET_ID ||
+    props.getProperty('PRIMARY_SPREADSHEET_ID') ||
+    ''
+  ).trim();
+
+  if (configuredId) {
+    try {
+      var ssById = SpreadsheetApp.openById(configuredId);
+      if (ssById) {
+        if (props.getProperty('PRIMARY_SPREADSHEET_ID') !== configuredId) {
+          props.setProperty('PRIMARY_SPREADSHEET_ID', configuredId);
+        }
+        return ssById;
+      }
+    } catch (openErr) {
+      Logger.log('Peringatan openById(' + configuredId + '): ' + openErr);
+    }
+  }
+
+  var activeSs = SpreadsheetApp.getActiveSpreadsheet();
+  if (activeSs) {
+    try {
+      var activeId = activeSs.getId();
+      if (activeId) {
+        props.setProperty('PRIMARY_SPREADSHEET_ID', activeId);
+        PRIMARY_SPREADSHEET_ID = activeId;
+      }
+      return SpreadsheetApp.openById(activeId);
+    } catch (ignore) {
+      return activeSs;
+    }
+  }
+
+  throw new Error('Database Spreadsheet Utama tidak ditemukan. Pastikan PRIMARY_SPREADSHEET_ID valid.');
+}
 
 var SHEETS = {
   VEHICLES: '44S_Ops_Vehicles',
@@ -202,29 +248,56 @@ SHEET_SCHEMAS[SHEETS.RECEIPT_VAULT] = [
 ];
 
 /**
- * 1. HTTP GET HANDLER
+ * 1. HTTP GET HANDLER (Mendukung JSON & JSONP untuk menghindari masalah HTTP 302 / CORS)
  */
 function doGet(e) {
   var params = (e && e.parameter) ? e.parameter : {};
+  var callback = params.callback ? String(params.callback).trim() : '';
+  var spreadsheetId = params.spreadsheetId ? String(params.spreadsheetId).trim() : '';
 
-  if (params.action === 'getAllData') {
-    var forceRefresh = params.nocache === '1';
-    return createJsonResponse(getAllSpreadsheetDataFast(forceRefresh));
-  }
+  try {
+    if (params.action === 'getAllData' || params.action === 'getData') {
+      var forceRefresh = params.nocache === '1' || params.forceRefresh === '1';
+      return createJsonResponse(getAllData(forceRefresh, spreadsheetId), callback);
+    }
 
-  if (params.action === 'ping') {
+    if (params.action === 'apiMutation' && params.payload) {
+      var lock = LockService.getScriptLock();
+      try {
+        lock.waitLock(15000);
+        var mutPayload = JSON.parse(params.payload);
+        if (spreadsheetId && !mutPayload.spreadsheetId) {
+          mutPayload.spreadsheetId = spreadsheetId;
+        }
+        var mutResult = processApiAction(mutPayload);
+        return createJsonResponse(mutResult, callback);
+      } finally {
+        try { lock.releaseLock(); } catch (ignore) {}
+      }
+    }
+
+    if (params.action === 'ping') {
+      var ss = getPrimarySpreadsheet(spreadsheetId);
+      return createJsonResponse({
+        status: 'success',
+        spreadsheetId: ss ? ss.getId() : '',
+        message: '44S Ops_pro Fast Cloud Engine Ready (Centralized Database & Granular CRUD)',
+        timestamp: new Date().toISOString()
+      }, callback);
+    }
+
+    if (params.action === 'dbHealth') {
+      var report = typeof getDatabaseHealthReport === 'function'
+        ? getDatabaseHealthReport(spreadsheetId)
+        : { status: 'success', message: 'Setup.gs siap dijalankan', timestamp: new Date().toISOString() };
+      return createJsonResponse(report, callback);
+    }
+  } catch (err) {
     return createJsonResponse({
-      status: 'success',
-      message: '44S Ops_pro Fast Cloud Engine Ready (25 Tabel Terintegrasi & Granular CRUD)',
+      status: 'error',
+      message: err && err.message ? err.message : String(err),
       timestamp: new Date().toISOString()
-    });
-  }
-
-  if (params.action === 'dbHealth') {
-    var report = typeof getDatabaseHealthReport === 'function'
-      ? getDatabaseHealthReport()
-      : { status: 'success', message: 'Setup.gs siap dijalankan' };
-    return createJsonResponse(report);
+    }, callback);
   }
 
   return HtmlService.createHtmlOutputFromFile('Index')
@@ -234,18 +307,22 @@ function doGet(e) {
 }
 
 /**
- * 2. HTTP POST HANDLER
+ * 2. HTTP POST HANDLER (Dilengkapi LockService & Format JSON Konsisten)
  */
 function doPost(e) {
   var lock = LockService.getScriptLock();
   try {
-    lock.waitLock(10000);
+    lock.waitLock(15000);
     var postData = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
-    var payload = JSON.parse(postData);
+    var payload = typeof postData === 'string' ? JSON.parse(postData) : postData;
     var result = processApiAction(payload);
     return createJsonResponse(result);
   } catch (err) {
-    return createJsonResponse({ status: 'error', message: err.toString() });
+    return createJsonResponse({
+      status: 'error',
+      message: err && err.message ? err.message : err.toString(),
+      timestamp: new Date().toISOString()
+    });
   } finally {
     try { lock.releaseLock(); } catch (ignore) {}
   }
@@ -255,17 +332,97 @@ function doPost(e) {
  * 3. NATIVE BRIDGE UNTUK INDEX.HTML (google.script.run.runClientApi)
  */
 function runClientApi(payload) {
+  if (!payload || payload.action === 'getAllData') {
+    return getAllData(Boolean(payload && payload.forceRefresh), payload && payload.spreadsheetId);
+  }
   var lock = LockService.getScriptLock();
   try {
-    lock.waitLock(10000);
-    if (!payload || payload.action === 'getAllData') {
-      return getAllSpreadsheetDataFast(payload && payload.forceRefresh);
-    }
+    lock.waitLock(15000);
     return processApiAction(payload);
   } catch (err) {
-    return { status: 'error', message: err.toString() };
+    return {
+      status: 'error',
+      message: err && err.message ? err.message : err.toString(),
+      timestamp: new Date().toISOString()
+    };
   } finally {
     try { lock.releaseLock(); } catch (ignore) {}
+  }
+}
+
+/**
+ * 4. FUNGSI CRUD STANDAR TERPUSAT (getAllData, saveData, updateData, deleteData)
+ */
+function getAllData(forceRefresh, explicitSpreadsheetId) {
+  return getAllSpreadsheetDataFast(forceRefresh, explicitSpreadsheetId);
+}
+
+function saveData(moduleOrSheet, record, explicitSpreadsheetId) {
+  var lock = LockService.getScriptLock();
+  var hasLock = false;
+  try {
+    hasLock = lock.tryLock(15000);
+    var ss = getPrimarySpreadsheet(explicitSpreadsheetId);
+    var sheetName = resolveSheetName(moduleOrSheet) || moduleOrSheet;
+    var res = upsertSingleRecord(ss, sheetName, record);
+    invalidateFastCache();
+    return {
+      status: 'success',
+      action: 'saveData',
+      module: moduleOrSheet,
+      result: res,
+      timestamp: new Date().toISOString()
+    };
+  } finally {
+    if (hasLock) {
+      try { lock.releaseLock(); } catch (ignore) {}
+    }
+  }
+}
+
+function updateData(moduleOrSheet, record, explicitSpreadsheetId) {
+  var lock = LockService.getScriptLock();
+  var hasLock = false;
+  try {
+    hasLock = lock.tryLock(15000);
+    var ss = getPrimarySpreadsheet(explicitSpreadsheetId);
+    var sheetName = resolveSheetName(moduleOrSheet) || moduleOrSheet;
+    var res = upsertSingleRecord(ss, sheetName, record);
+    invalidateFastCache();
+    return {
+      status: 'success',
+      action: 'updateData',
+      module: moduleOrSheet,
+      result: res,
+      timestamp: new Date().toISOString()
+    };
+  } finally {
+    if (hasLock) {
+      try { lock.releaseLock(); } catch (ignore) {}
+    }
+  }
+}
+
+function deleteData(moduleOrSheet, idOrPayload, explicitSpreadsheetId) {
+  var lock = LockService.getScriptLock();
+  var hasLock = false;
+  try {
+    hasLock = lock.tryLock(15000);
+    var ss = getPrimarySpreadsheet(explicitSpreadsheetId);
+    var sheetName = resolveSheetName(moduleOrSheet) || moduleOrSheet;
+    var res = deleteRowById(ss, sheetName, idOrPayload);
+    invalidateFastCache();
+    return {
+      status: 'success',
+      action: 'deleteData',
+      module: moduleOrSheet,
+      result: res,
+      timestamp: new Date().toISOString()
+    };
+  } finally {
+    if (hasLock) {
+      try { lock.releaseLock(); } catch (ignore) {}
+    }
   }
 }
 
@@ -282,6 +439,7 @@ function syncMasterRefIndex(ss, refType, record, isDelete) {
       deleteRowById(ss, SHEETS.MASTER_REF, { id: masterId });
       return;
     }
+    var nowIso = new Date().toISOString();
     var refItem = {
       id: masterId,
       refType: refType,
@@ -290,7 +448,8 @@ function syncMasterRefIndex(ss, refType, record, isDelete) {
       category: record.category || record.group || record.jobTitle || record.accountType || record.vehicleClassification || refType,
       companyName: record.companyName || record.ownerCompany || record.department || 'PT Transindo Logistik',
       status: record.status || (record.isActive === false ? 'inactive' : 'active'),
-      updatedAt: new Date().toISOString()
+      createdAt: record.createdAt || record.CreatedAt || nowIso,
+      updatedAt: nowIso
     };
     upsertSingleRecord(ss, SHEETS.MASTER_REF, refItem);
   } catch (ignore) {}
@@ -300,16 +459,36 @@ function syncMasterRefIndex(ss, refType, record, isDelete) {
  * Router Aksi Backend (Fokus Pada Item yang Dipilih Saja)
  */
 function processApiAction(payload) {
-  var action = payload.action;
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var action = payload && payload.action ? payload.action : 'ping';
+  var ss = getPrimarySpreadsheet(payload && payload.spreadsheetId);
   var itemData = payload.data !== undefined ? payload.data : payload.payload;
+
+  if (action === 'getAllData' || action === 'getData') {
+    return getAllData(Boolean(payload.forceRefresh || payload.nocache), payload && payload.spreadsheetId);
+  }
+
+  if (action === 'saveData') {
+    return saveData(payload.module || payload.sheet, itemData, payload.spreadsheetId);
+  }
+  if (action === 'updateData') {
+    return updateData(payload.module || payload.sheet, itemData, payload.spreadsheetId);
+  }
+  if (action === 'deleteData') {
+    return deleteData(payload.module || payload.sheet, itemData || payload.id, payload.spreadsheetId);
+  }
 
   if (action === 'initDatabase') {
     if (typeof setupDatabase === 'function') {
-      return setupDatabase();
+      return setupDatabase(payload && payload.spreadsheetId);
     }
     ensureAllSheetsReady(ss);
-    return { status: 'success', message: 'Seluruh Tabel Database Utama & Master Referensi siap digunakan.' };
+    invalidateFastCache();
+    return {
+      status: 'success',
+      spreadsheetId: ss.getId(),
+      message: 'Seluruh Tabel Database Utama & Master Referensi siap digunakan.',
+      timestamp: new Date().toISOString()
+    };
   }
 
   if (action === 'optimizeDatabase') {
@@ -507,26 +686,48 @@ function processApiAction(payload) {
   return { status: 'success', message: 'Action diterima: ' + action };
 }
 
-function getAllSpreadsheetDataFast(forceRefresh) {
+function getAllSpreadsheetDataFast(forceRefresh, explicitSpreadsheetId) {
   var cache = CacheService.getScriptCache();
   if (!forceRefresh) {
-    var cachedJson = cache.get(CACHE_KEY_ALL_DATA);
-    if (cachedJson) {
-      try {
-        var parsed = JSON.parse(cachedJson);
-        parsed.fromCache = true;
-        return parsed;
-      } catch (e) {}
-    }
+    try {
+      var metaRaw = cache.get(CACHE_KEY_ALL_DATA + '_META');
+      if (metaRaw) {
+        var meta = JSON.parse(metaRaw);
+        if (meta && meta.chunks > 0) {
+          var keys = [];
+          for (var c = 0; c < meta.chunks; c++) {
+            keys.push(CACHE_KEY_ALL_DATA + '_CHUNK_' + c);
+          }
+          var chunkMap = cache.getAll(keys);
+          var combinedStr = '';
+          var allPresent = true;
+          for (var k = 0; k < meta.chunks; k++) {
+            var part = chunkMap[CACHE_KEY_ALL_DATA + '_CHUNK_' + k];
+            if (!part) {
+              allPresent = false;
+              break;
+            }
+            combinedStr += part;
+          }
+          if (allPresent && combinedStr) {
+            var parsed = JSON.parse(combinedStr);
+            parsed.fromCache = true;
+            return parsed;
+          }
+        }
+      }
+    } catch (e) {}
   }
 
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  ensureAllSheetsReady(ss);
+  var ss = getPrimarySpreadsheet(explicitSpreadsheetId);
   var vaultMap = loadReceiptVaultMap(ss);
+  var equipmentRows = readSheetFast(ss, SHEETS.EQUIPMENT_FLOWS, vaultMap);
+  var auditRows = readSheetFast(ss, SHEETS.AUDIT_LOGS, vaultMap, 200);
 
   var responsePayload = {
     status: 'success',
     fromCache: false,
+    spreadsheetId: ss.getId(),
     timestamp: new Date().toISOString(),
     data: {
       vehicles: readSheetFast(ss, SHEETS.VEHICLES, vaultMap),
@@ -534,8 +735,8 @@ function getAllSpreadsheetDataFast(forceRefresh) {
       fuelLogs: readSheetFast(ss, SHEETS.FUEL, vaultMap),
       finances: readSheetFast(ss, SHEETS.FINANCE, vaultMap),
       pocketFlows: readSheetFast(ss, SHEETS.POCKET_FLOWS, vaultMap),
-      equipmentList: readSheetFast(ss, SHEETS.EQUIPMENT_FLOWS, vaultMap),
-      equipmentFlows: readSheetFast(ss, SHEETS.EQUIPMENT_FLOWS, vaultMap),
+      equipmentList: equipmentRows,
+      equipmentFlows: equipmentRows,
       tripSheets: readSheetFast(ss, SHEETS.TRIP_SHEETS, vaultMap),
       timesheets: readSheetFast(ss, SHEETS.TIMESHEETS, vaultMap),
       maintenance: readSheetFast(ss, SHEETS.MAINTENANCE, vaultMap),
@@ -554,15 +755,25 @@ function getAllSpreadsheetDataFast(forceRefresh) {
       depositTopUps: readSheetFast(ss, SHEETS.DEPOSIT_TOPUPS, vaultMap),
       depositRequests: readSheetFast(ss, SHEETS.DEPOSIT_REQUESTS, vaultMap),
       users: readSheetFast(ss, SHEETS.USERS, vaultMap),
-      auditLogs: readSheetFast(ss, SHEETS.AUDIT_LOGS, vaultMap),
+      auditLogs: auditRows,
       masterRef: readSheetFast(ss, SHEETS.MASTER_REF, vaultMap)
     }
   };
 
   try {
     var serialized = JSON.stringify(responsePayload);
-    if (serialized.length < 95000) {
-      cache.put(CACHE_KEY_ALL_DATA, serialized, CACHE_TTL_SECONDS);
+    var chunkSize = 85000;
+    var totalChunks = Math.ceil(serialized.length / chunkSize);
+    if (totalChunks <= CACHE_MAX_CHUNKS) {
+      var toStore = {};
+      for (var idx = 0; idx < totalChunks; idx++) {
+        toStore[CACHE_KEY_ALL_DATA + '_CHUNK_' + idx] = serialized.substring(idx * chunkSize, (idx + 1) * chunkSize);
+      }
+      toStore[CACHE_KEY_ALL_DATA + '_META'] = JSON.stringify({
+        chunks: totalChunks,
+        cachedAt: new Date().toISOString()
+      });
+      cache.putAll(toStore, CACHE_TTL_SECONDS);
     }
   } catch (ignore) {}
 
@@ -571,7 +782,12 @@ function getAllSpreadsheetDataFast(forceRefresh) {
 
 function invalidateFastCache() {
   try {
-    CacheService.getScriptCache().remove(CACHE_KEY_ALL_DATA);
+    var cache = CacheService.getScriptCache();
+    var keys = [CACHE_KEY_ALL_DATA, CACHE_KEY_ALL_DATA + '_META'];
+    for (var i = 0; i < CACHE_MAX_CHUNKS; i++) {
+      keys.push(CACHE_KEY_ALL_DATA + '_CHUNK_' + i);
+    }
+    cache.removeAll(keys);
   } catch (ignore) {}
 }
 
@@ -622,18 +838,27 @@ function saveToReceiptVault(ss, recordId, fieldKey, fullDataUrl) {
   }
 }
 
-function readSheetFast(ss, sheetName, vaultMap) {
+function readSheetFast(ss, sheetName, vaultMap, maxTailRows) {
   var sheet = ss.getSheetByName(sheetName);
   if (!sheet) return [];
   var lastRow = sheet.getLastRow();
   var lastCol = sheet.getLastColumn();
   if (lastRow <= 1 || lastCol < 1) return [];
 
-  var values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  var values;
+  if (maxTailRows && lastRow - 1 > maxTailRows) {
+    var headerRow = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    var startDataRow = Math.max(2, lastRow - maxTailRows + 1);
+    var tailData = sheet.getRange(startDataRow, 1, lastRow - startDataRow + 1, lastCol).getValues();
+    values = [headerRow].concat(tailData);
+  } else {
+    values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  }
   var headers = values[0];
   var schemaHeaders = SHEET_SCHEMAS[sheetName] || [];
   var results = [];
   var vMap = vaultMap || {};
+  var dedupIndexById = {};
 
   for (var i = 1; i < values.length; i++) {
     var row = values[i];
@@ -755,10 +980,92 @@ function readSheetFast(ss, sheetName, vaultMap) {
       finalObj.suratJalanNumber = finalObj.doNumber;
     }
 
+    // 4. Pastikan CreatedAt & UpdatedAt terisi untuk integritas sinkronisasi antar-user
+    var fallbackTs = finalObj.updatedAt || finalObj.UpdatedAt || finalObj.createdAt || finalObj.CreatedAt || finalObj.timestamp || finalObj.date || '';
+    if (!finalObj.createdAt && !finalObj.CreatedAt) {
+      finalObj.createdAt = fallbackTs;
+      finalObj.CreatedAt = fallbackTs;
+    } else {
+      finalObj.createdAt = finalObj.createdAt || finalObj.CreatedAt;
+      finalObj.CreatedAt = finalObj.createdAt;
+    }
+    if (!finalObj.updatedAt && !finalObj.UpdatedAt) {
+      finalObj.updatedAt = fallbackTs;
+      finalObj.UpdatedAt = fallbackTs;
+    } else {
+      finalObj.updatedAt = finalObj.updatedAt || finalObj.UpdatedAt;
+      finalObj.UpdatedAt = finalObj.updatedAt;
+    }
+
     finalObj._sheetRowIndex = i - 1;
-    results.push(finalObj);
+
+    // 5. Abaikan data dummy template lama jika masih tersisa di baris sheet
+    if (isDummyRecordGas(finalObj)) {
+      continue;
+    }
+
+    // 6. Cegah duplikasi ID saat pembacaan (pilih record dengan UpdatedAt terbaru)
+    var recKey = String(finalObj.id || '').trim();
+    if (recKey && dedupIndexById[recKey] !== undefined) {
+      var prevIdx = dedupIndexById[recKey];
+      var prevObj = results[prevIdx];
+      var prevTime = String(prevObj.updatedAt || prevObj.UpdatedAt || '');
+      var currTime = String(finalObj.updatedAt || finalObj.UpdatedAt || '');
+      if (!prevTime || currTime >= prevTime) {
+        results[prevIdx] = finalObj;
+      }
+    } else {
+      if (recKey) {
+        dedupIndexById[recKey] = results.length;
+      }
+      results.push(finalObj);
+    }
   }
   return results;
+}
+
+var DUMMY_ID_LOOKUP = {
+  'DEP-001': 1, 'DEP-002': 1, 'DEP-003': 1, 'DEP-004': 1,
+  'ACC-BCA': 1, 'ACC-MANDIRI': 1, 'ACC-CASH': 1, 'ACC-ETOLL': 1, 'ACC-BRI-SINAR': 1, 'ACC-BNI-MAJU': 1,
+  'V-001': 1, 'V-002': 1, 'V-003': 1, 'V-004': 1, 'V-005': 1, 'V-006': 1,
+  'TAX-001': 1, 'TAX-002': 1, 'TAX-003': 1, 'TAX-004': 1, 'TAX-005': 1, 'TAX-006': 1,
+  'FL-001': 1, 'FL-002': 1, 'FL-003': 1, 'FL-004': 1, 'FL-005': 1, 'FL-006': 1,
+  'FIN-001': 1, 'FIN-002': 1, 'FIN-003': 1, 'FIN-004': 1, 'FIN-005': 1, 'FIN-006': 1, 'FIN-007': 1, 'FIN-008': 1, 'FIN-009': 1, 'FIN-010': 1,
+  'TS-001': 1, 'TS-002': 1, 'TS-003': 1, 'TS-004': 1,
+  'MNT-001': 1, 'MNT-002': 1, 'MNT-003': 1,
+  'DRV-001': 1, 'DRV-002': 1, 'DRV-003': 1, 'DRV-004': 1, 'DRV-005': 1, 'DRV-006': 1, 'DRV-007': 1, 'DRV-008': 1, 'DRV-009': 1, 'DRV-010': 1,
+  'LOG-001': 1, 'LOG-002': 1, 'LOG-003': 1, 'LOG-004': 1, 'LOG-005': 1, 'LOG-006': 1, 'LOG-007': 1, 'LOG-008': 1, 'LOG-009': 1, 'LOG-010': 1,
+  'EQ-001': 1, 'EQ-002': 1, 'EQ-003': 1, 'EQ-004': 1, 'EQ-005': 1, 'EQ-006': 1,
+  'SAKU-001': 1, 'SAKU-002': 1, 'SAKU-003': 1, 'SAKU-004': 1,
+  'SUP-001': 1, 'SUP-002': 1, 'SUP-003': 1, 'SUP-004': 1, 'SUP-005': 1, 'SUP-006': 1,
+  'ADM-001': 1, 'ADM-002': 1, 'ADM-003': 1, 'ADM-004': 1, 'ADM-005': 1,
+  'TOP-202608-01': 1, 'TOP-202608-02': 1, 'TOP-202608-03': 1, 'TOP-202608-04': 1,
+  'REQ-DEP-202608-01': 1, 'REQ-DEP-202608-02': 1, 'REQ-DEP-202608-03': 1, 'REQ-DEP-202608-04': 1, 'REQ-DEP-202608-05': 1, 'REQ-DEP-202608-06': 1,
+  'INV-SP-001': 1, 'INV-SP-002': 1, 'INV-SP-003': 1, 'INV-SP-004': 1, 'INV-SP-005': 1, 'INV-SP-006': 1,
+  'INV-SP-007': 1, 'INV-SP-008': 1, 'INV-SP-009': 1, 'INV-SP-010': 1, 'INV-SP-011': 1, 'INV-SP-012': 1,
+  'MOV-SP-001': 1, 'MOV-SP-002': 1, 'MOV-SP-003': 1, 'MOV-SP-004': 1, 'MOV-SP-005': 1
+};
+
+var DUMMY_PLATES_LOOKUP = {
+  'B 9482 TDE': 1,
+  'B 9812 UXA': 1,
+  'D 8841 ABG': 1,
+  'B 1409 PYX': 1,
+  'B 2391 POK': 1,
+  'B 7710 KLM': 1
+};
+
+function isDummyRecordGas(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  var rid = String(obj.id || '').trim();
+  if (rid && (DUMMY_ID_LOOKUP[rid] === 1 || rid.indexOf('__SYS_MASTER_SYNC_') === 0)) {
+    return true;
+  }
+  var plate = String(obj.nopol || obj.plateNumber || obj['No. Polisi'] || '').trim().toUpperCase();
+  if (plate && DUMMY_PLATES_LOOKUP[plate] === 1) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -768,7 +1075,7 @@ function readSheetFast(ss, sheetName, vaultMap) {
 function batchUpsertSheet(ss, sheetName, records) {
   if (!Array.isArray(records) || records.length === 0) return;
   for (var i = 0; i < records.length; i++) {
-    if (records[i] && records[i].id) {
+    if (records[i] && records[i].id && !isDummyRecordGas(records[i])) {
       upsertSingleRecord(ss, sheetName, records[i]);
     }
   }
@@ -776,56 +1083,116 @@ function batchUpsertSheet(ss, sheetName, records) {
 
 /**
  * Fokus Edit / Tambah 1 Data Terpilih Saja Berdasarkan ID Unik
+ * Dilengkapi CreatedAt, UpdatedAt, dan Pencegahan Duplikasi Baris
  */
 function upsertSingleRecord(ss, sheetName, record) {
   if (!record || typeof record !== 'object') return { updated: false, reason: 'Data kosong' };
+  if (isDummyRecordGas(record)) {
+    return { updated: false, skippedDummy: true, reason: 'Data dummy diabaikan' };
+  }
+  var nowIso = new Date().toISOString();
   var targetId = String(record.id || '').trim();
-  if (!targetId) return { updated: false, reason: 'ID data kosong' };
+  if (!targetId) {
+    targetId = 'REC-' + Date.now() + '-' + Math.floor(Math.random() * 1000);
+    record.id = targetId;
+  }
 
   var headers = SHEET_SCHEMAS[sheetName] || ['id', 'rawJson'];
   var sheet = getOrCreateSheetWithSchema(ss, sheetName, headers);
-  var cleanRec = sanitizeRecordForDatabase(record, ss);
-  var rowValues = mapRecordToRow(cleanRec, headers);
 
   var lastRow = sheet.getLastRow();
   var lastCol = Math.max(sheet.getLastColumn(), headers.length);
+  var existingRowNumber = -1;
+  var existingParsedObj = null;
+
   if (lastRow > 1) {
     var allRows = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
 
     // Pass 1: Match by Column A ID or embedded rawJson ID
     for (var i = 0; i < allRows.length; i++) {
       var row = allRows[i];
-      if (String(row[0] || '').trim() === targetId) {
-        sheet.getRange(i + 2, 1, 1, headers.length).setValues([rowValues]);
-        return { updated: true, mode: 'edit_single_row', id: targetId, row: i + 2 };
-      }
+      var colAId = String(row[0] || '').trim();
+      var rowJsonObj = null;
       for (var c = row.length - 1; c >= 0; c--) {
         if (typeof row[c] === 'string' && row[c].indexOf('"id"') !== -1) {
           try {
             var parsed = JSON.parse(row[c]);
-            if (parsed && String(parsed.id || '').trim() === targetId) {
-              sheet.getRange(i + 2, 1, 1, headers.length).setValues([rowValues]);
-              return { updated: true, mode: 'edit_single_row_json', id: targetId, row: i + 2 };
+            if (parsed && typeof parsed === 'object') {
+              rowJsonObj = parsed;
+              break;
             }
           } catch (ignore) {}
         }
       }
+
+      if (colAId === targetId || (rowJsonObj && String(rowJsonObj.id || '').trim() === targetId)) {
+        existingRowNumber = i + 2;
+        existingParsedObj = rowJsonObj;
+        break;
+      }
     }
 
     // Pass 2: Match fallback row index ID (e.g. VEH-ROW-1 or _sheetRowIndex) for legacy rows without ID
-    var rowMatch = targetId.match(/ROW-(\d+)/i);
-    var fallbackIdx = rowMatch ? (parseInt(rowMatch[1], 10) - 1) : (typeof record._sheetRowIndex === 'number' ? record._sheetRowIndex : -1);
-    if (fallbackIdx >= 0 && fallbackIdx < allRows.length) {
-      var existingColA = String(allRows[fallbackIdx][0] || '').trim();
-      if (!existingColA || existingColA === targetId || existingColA.indexOf('ROW-') !== -1) {
-        sheet.getRange(fallbackIdx + 2, 1, 1, headers.length).setValues([rowValues]);
-        return { updated: true, mode: 'edit_single_row_index', id: targetId, row: fallbackIdx + 2 };
+    if (existingRowNumber < 0) {
+      var rowMatch = targetId.match(/ROW-(\d+)/i);
+      var fallbackIdx = rowMatch ? (parseInt(rowMatch[1], 10) - 1) : (typeof record._sheetRowIndex === 'number' ? record._sheetRowIndex : -1);
+      if (fallbackIdx >= 0 && fallbackIdx < allRows.length) {
+        var existingColA = String(allRows[fallbackIdx][0] || '').trim();
+        if (!existingColA || existingColA === targetId || existingColA.indexOf('ROW-') !== -1) {
+          existingRowNumber = fallbackIdx + 2;
+        }
       }
     }
   }
 
+  var recordWithTimestamps = JSON.parse(JSON.stringify(record));
+  var preservedCreatedAt =
+    (existingParsedObj && (existingParsedObj.createdAt || existingParsedObj.CreatedAt)) ||
+    recordWithTimestamps.createdAt ||
+    recordWithTimestamps.CreatedAt ||
+    nowIso;
+  recordWithTimestamps.createdAt = preservedCreatedAt;
+  recordWithTimestamps.CreatedAt = preservedCreatedAt;
+  recordWithTimestamps.updatedAt = nowIso;
+  recordWithTimestamps.UpdatedAt = nowIso;
+
+  var cleanRec = sanitizeRecordForDatabase(recordWithTimestamps, ss);
+  var rowValues = mapRecordToRow(cleanRec, headers);
+
+  if (existingRowNumber >= 2) {
+    sheet.getRange(existingRowNumber, 1, 1, headers.length).setValues([rowValues]);
+    return {
+      updated: true,
+      mode: 'edit_single_row',
+      id: targetId,
+      row: existingRowNumber,
+      createdAt: preservedCreatedAt,
+      updatedAt: nowIso
+    };
+  }
+
   sheet.getRange(lastRow + 1, 1, 1, headers.length).setValues([rowValues]);
-  return { updated: true, mode: 'insert_single_row', id: targetId, row: lastRow + 1 };
+  return {
+    updated: true,
+    mode: 'insert_single_row',
+    id: targetId,
+    row: lastRow + 1,
+    createdAt: preservedCreatedAt,
+    updatedAt: nowIso
+  };
+}
+
+function safeDeleteSheetRow(sheet, rowNum, lastCol) {
+  try {
+    if (sheet.getMaxRows() <= 2) {
+      sheet.insertRowAfter(sheet.getMaxRows());
+    }
+    sheet.deleteRow(rowNum);
+  } catch (e) {
+    try {
+      sheet.getRange(rowNum, 1, 1, Math.max(lastCol || 1, sheet.getLastColumn(), 1)).clearContent();
+    } catch (ignore) {}
+  }
 }
 
 /**
@@ -853,25 +1220,32 @@ function deleteRowById(ss, sheetName, idOrPayload) {
   var lastCol = Math.max(sheet.getLastColumn(), 1);
   var allRows = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
 
-  // Pass 1: Match by Column A ID or embedded rawJson ID
+  // Pass 1: Match by Column A ID or embedded rawJson ID (scan bottom-up so duplicate rows with same ID are also cleaned safely)
   if (targetId) {
-    for (var i = 0; i < allRows.length; i++) {
+    var deletedRows = [];
+    for (var i = allRows.length - 1; i >= 0; i--) {
       var row = allRows[i];
-      if (String(row[0] || '').trim() === targetId) {
-        sheet.deleteRow(i + 2);
-        return { deleted: true, mode: 'delete_single_row', id: targetId, row: i + 2 };
-      }
-      for (var c = row.length - 1; c >= 0; c--) {
-        if (typeof row[c] === 'string' && row[c].indexOf('"id"') !== -1) {
-          try {
-            var parsed = JSON.parse(row[c]);
-            if (parsed && String(parsed.id || '').trim() === targetId) {
-              sheet.deleteRow(i + 2);
-              return { deleted: true, mode: 'delete_single_row_json', id: targetId, row: i + 2 };
-            }
-          } catch (ignore) {}
+      var isMatch = String(row[0] || '').trim() === targetId;
+      if (!isMatch) {
+        for (var c = row.length - 1; c >= 0; c--) {
+          if (typeof row[c] === 'string' && row[c].indexOf('"id"') !== -1) {
+            try {
+              var parsed = JSON.parse(row[c]);
+              if (parsed && String(parsed.id || '').trim() === targetId) {
+                isMatch = true;
+                break;
+              }
+            } catch (ignore) {}
+          }
         }
       }
+      if (isMatch) {
+        safeDeleteSheetRow(sheet, i + 2, lastCol);
+        deletedRows.push(i + 2);
+      }
+    }
+    if (deletedRows.length > 0) {
+      return { deleted: true, mode: 'delete_single_row', id: targetId, rows: deletedRows };
     }
   }
 
@@ -879,7 +1253,7 @@ function deleteRowById(ss, sheetName, idOrPayload) {
   var rowMatch = targetId ? targetId.match(/ROW-(\d+)/i) : null;
   var fallbackIdx = rowMatch ? (parseInt(rowMatch[1], 10) - 1) : targetRowIndex;
   if (fallbackIdx >= 0 && fallbackIdx < allRows.length) {
-    sheet.deleteRow(fallbackIdx + 2);
+    safeDeleteSheetRow(sheet, fallbackIdx + 2, lastCol);
     return { deleted: true, mode: 'delete_single_row_index', id: targetId, row: fallbackIdx + 2 };
   }
 
@@ -890,7 +1264,7 @@ function sanitizeRecordForDatabase(record, ss) {
   if (!record || typeof record !== 'object') return {};
   var copy = JSON.parse(JSON.stringify(record));
   delete copy._sheetRowIndex;
-  var activeSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+  var activeSs = ss || getPrimarySpreadsheet();
   var heavyFields = ['receiptProofUrl', 'attachmentUrl', 'attachmentDataUrl', 'receiptDataUrl', 'photoUrl', 'ktpPhotoUrl', 'simPhotoUrl', 'proofImage'];
 
   // 1. Keep compact receipts (<= 38,000 chars / ~26 KB) directly in rawJson (1 cell, hemat penyimpanan).
@@ -1279,11 +1653,11 @@ function autoRepairSheetAlignment(sheet, sheetName, headers) {
       }
     }
 
-    if (needsRewrite && repairedRows.length > 0) {
-      if (lastCol > headers.length) {
-        sheet.getRange(2, 1, repairedRows.length, lastCol).clearContent();
-      }
+    if (needsRewrite && repairedRows.length === values.length && repairedRows.length > 0) {
       sheet.getRange(2, 1, repairedRows.length, headers.length).setValues(repairedRows);
+      if (lastCol > headers.length) {
+        sheet.getRange(2, headers.length + 1, repairedRows.length, lastCol - headers.length).clearContent();
+      }
     }
   } catch (ignore) {}
 }
@@ -1360,8 +1734,8 @@ function resolveSheetName(moduleKey) {
   return map[moduleKey] || null;
 }
 
-function checkAndSendOperationalAlarms(customRecipient) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function checkAndSendOperationalAlarms(customRecipient, explicitSpreadsheetId) {
+  var ss = getPrimarySpreadsheet(explicitSpreadsheetId);
   var taxes = readSheetFast(ss, SHEETS.TAXES);
   var vehicles = readSheetFast(ss, SHEETS.VEHICLES);
   var today = new Date();
@@ -1397,8 +1771,13 @@ function checkAndSendOperationalAlarms(customRecipient) {
   return 0;
 }
 
-function createJsonResponse(data) {
-  return ContentService.createTextOutput(JSON.stringify(data))
+function createJsonResponse(data, callback) {
+  var jsonStr = JSON.stringify(data || { status: 'error', message: 'Empty response' });
+  if (callback && /^[a-zA-Z0-9_$.]+$/.test(callback)) {
+    return ContentService.createTextOutput(callback + '(' + jsonStr + ');')
+      .setMimeType(ContentService.MimeType.JAVASCRIPT);
+  }
+  return ContentService.createTextOutput(jsonStr)
     .setMimeType(ContentService.MimeType.JSON);
 }
 `;
@@ -1407,10 +1786,10 @@ export const GAS_SETUP_GS = `/**
  * ============================================================================
  * 2. FILE: Setup.gs
  * 44S Ops_pro Enterprise - Database Initializer & Cell Quota Optimizer
- * (AMAN DATA RIIL — TANPA PERINTAH HAPUS SEMUA DATA)
+ * (AMAN DATA RIIL — KONEKSI TERPUSAT SpreadsheetApp.openById)
  * ============================================================================
  * Fungsi Utama Setup.gs:
- * 1. setupDatabase()                : Menyiapkan struktur 26 Sheet Utama & Master Referensi tanpa menghapus data yang sudah ada.
+ * 1. setupDatabase()                : Menyiapkan struktur 27 Sheet Utama & Master Referensi tanpa menghapus data yang sudah ada.
  * 2. optimizeAllDatabaseSheets()    : Memangkas baris/kolom kosong di bawah data terakhir (Hemat Kuota 10 Juta Sel).
  * 3. getDatabaseHealthReport()      : Mengukur pemakaian sel database & performa anti-lemot.
  * 4. setupDailyTrigger()            : Mengaktifkan cron job harian (jam 07:00 WIB) untuk kompresi sel kosong & alarm pajak.
@@ -1421,7 +1800,7 @@ function onOpen() {
   try {
     var ui = SpreadsheetApp.getUi();
     ui.createMenu('🚛 44S Ops_pro Admin')
-      .addItem('1. Inisialisasi Struktur 26 Sheet Database & Master Referensi (Aman Data)', 'setupDatabase')
+      .addItem('1. Inisialisasi Struktur 27 Sheet Database & Master Referensi (Aman Data)', 'setupDatabase')
       .addItem('2. Optimasi & Pangkas Sel Kosong (Anti-Lemot)', 'optimizeAllDatabaseSheets')
       .addSeparator()
       .addItem('3. Cek Kesehatan & Kuota Sel Database', 'showDatabaseHealthDialog')
@@ -1431,10 +1810,12 @@ function onOpen() {
 }
 
 /**
- * 1. INISIALISASI STRUKTUR 26 SHEET UTAMA & MASTER REFERENSI (TANPA MENGHAPUS DATA YANG SUDAH ADA)
+ * 1. INISIALISASI STRUKTUR 27 SHEET UTAMA & MASTER REFERENSI (TANPA MENGHAPUS DATA YANG SUDAH ADA)
  */
-function setupDatabase() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function setupDatabase(explicitSpreadsheetId) {
+  var ss = typeof getPrimarySpreadsheet === 'function'
+    ? getPrimarySpreadsheet(explicitSpreadsheetId)
+    : SpreadsheetApp.openById(explicitSpreadsheetId || PropertiesService.getScriptProperties().getProperty('PRIMARY_SPREADSHEET_ID'));
   ensureAllSheetsReady(ss);
 
   for (var key in SHEETS) {
@@ -1462,23 +1843,26 @@ function setupDatabase() {
   invalidateFastCache();
   return {
     status: 'success',
+    spreadsheetId: ss.getId(),
     message: '27 Sheet Database 44S Ops_pro (termasuk ReceiptVault Hemat Penyimpanan) siap digunakan (Data yang ada tetap aman).',
-    health: getDatabaseHealthReport()
+    health: getDatabaseHealthReport(explicitSpreadsheetId)
   };
 }
 
 /**
  * Alias kompatibilitas untuk setupCompleteFleetOpsDatabase()
  */
-function setupCompleteFleetOpsDatabase() {
-  return setupDatabase();
+function setupCompleteFleetOpsDatabase(explicitSpreadsheetId) {
+  return setupDatabase(explicitSpreadsheetId);
 }
 
 /**
  * 2. OPTIMASI & PENGHEMATAN SEL KOSONG DATABASE (ANTI-LEMOT)
  */
-function optimizeAllDatabaseSheets() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function optimizeAllDatabaseSheets(explicitSpreadsheetId) {
+  var ss = typeof getPrimarySpreadsheet === 'function'
+    ? getPrimarySpreadsheet(explicitSpreadsheetId)
+    : SpreadsheetApp.openById(explicitSpreadsheetId || PropertiesService.getScriptProperties().getProperty('PRIMARY_SPREADSHEET_ID'));
   var sheets = ss.getSheets();
   var trimmedRowsTotal = 0;
   var trimmedColsTotal = 0;
@@ -1509,12 +1893,14 @@ function optimizeAllDatabaseSheets() {
     status: 'success',
     trimmedRows: trimmedRowsTotal,
     trimmedCols: trimmedColsTotal,
-    health: getDatabaseHealthReport()
+    health: getDatabaseHealthReport(explicitSpreadsheetId)
   };
 }
 
-function getDatabaseHealthReport() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function getDatabaseHealthReport(explicitSpreadsheetId) {
+  var ss = typeof getPrimarySpreadsheet === 'function'
+    ? getPrimarySpreadsheet(explicitSpreadsheetId)
+    : SpreadsheetApp.openById(explicitSpreadsheetId || PropertiesService.getScriptProperties().getProperty('PRIMARY_SPREADSHEET_ID'));
   var sheets = ss.getSheets();
   var totalCellsAllocated = 0;
   var totalActiveRows = 0;

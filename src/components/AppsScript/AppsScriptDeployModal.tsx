@@ -100,7 +100,7 @@ export const AppsScriptDeployModal: React.FC<Props> = ({
     setIsTesting(true);
     setStatusMsg({ type: 'info', text: 'Menghubungi Server Google Apps Script & menginisialisasi 16 Sheet...' });
 
-    const res = await syncToGoogleAppsScript(urlInput.trim(), 'initDatabase', {});
+    const res = await syncToGoogleAppsScript(urlInput.trim(), 'initDatabase', {}, spreadsheetInput.trim());
     setIsTesting(false);
 
     if (res.success) {
@@ -137,7 +137,7 @@ export const AppsScriptDeployModal: React.FC<Props> = ({
       text: 'Mengirim seluruh 16 modul data ke Google Spreadsheet (Mode Batch setValues Cepat)...'
     });
 
-    const res = await syncToGoogleAppsScript(urlInput.trim(), 'bulkSync', allAppData);
+    const res = await syncToGoogleAppsScript(urlInput.trim(), 'bulkSync', allAppData, spreadsheetInput.trim());
     setIsPushing(false);
 
     if (res.success) {
@@ -171,7 +171,7 @@ export const AppsScriptDeployModal: React.FC<Props> = ({
     setIsPulling(true);
     setStatusMsg({ type: 'info', text: 'Mengambil data terbaru dari Google Spreadsheet (Fast Cache)...' });
 
-    const res = await fetchAppDataFromGAS(urlInput.trim());
+    const res = await fetchAppDataFromGAS(urlInput.trim(), true, spreadsheetInput.trim());
     setIsPulling(false);
 
     if (res.success && res.data) {
