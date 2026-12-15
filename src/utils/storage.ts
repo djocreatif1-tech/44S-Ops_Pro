@@ -92,7 +92,8 @@ const STORAGE_KEYS = {
   DEPOSIT_TOPUP_HISTORY: 'fleetops_deposit_topups_v1',
   DEPOSIT_REQUESTS: 'fleetops_deposit_requests_v1',
   SPAREPART_INVENTORY: 'fleetops_sparepart_inventory_v1',
-  SPAREPART_MOVEMENTS: 'fleetops_sparepart_movements_v1'
+  SPAREPART_MOVEMENTS: 'fleetops_sparepart_movements_v1',
+  LAST_TAB: 'fleetops_last_tab_v1'
 };
 
 const FIELD_ALIAS_MAP: Record<string, string[]> = {
@@ -802,25 +803,20 @@ function readStoredArray<T>(key: string, fallback: T[]): T[] {
   }
 }
 
-const lastWrittenSignatureMap = new Map<string, string>();
+const lastWrittenSerializedMap = new Map<string, string>();
 
 function writeStoredArray<T>(key: string, data: T[]) {
   if (!Array.isArray(data)) return;
   const prefix = key.replace('fleetops_', '').replace('_v1', '').slice(0, 4).toUpperCase() || 'REC';
   const backupKey = `${key}_backup_vault`;
   const normalized = stripDummyRecords<T>(data, prefix);
+  const serialized = JSON.stringify(normalized);
 
-  // Fast signature check to skip redundant JSON.stringify + localStorage writes when array hasn't changed
-  const quickSig = `${normalized.length}:${normalized
-    .slice(0, 15)
-    .map((x: any) => `${x?.id || ''}_${x?.updatedAt || x?.UpdatedAt || x?.amount || x?.totalCost || x?.currentBalance || ''}`)
-    .join('|')}`;
-  if (lastWrittenSignatureMap.get(key) === quickSig && localStorage.getItem(key) !== null) {
+  if (lastWrittenSerializedMap.get(key) === serialized && localStorage.getItem(key) !== null) {
     return;
   }
-  lastWrittenSignatureMap.set(key, quickSig);
+  lastWrittenSerializedMap.set(key, serialized);
 
-  const serialized = JSON.stringify(normalized);
   try {
     localStorage.setItem(key, serialized);
     localStorage.setItem(backupKey, serialized);
@@ -837,10 +833,20 @@ export const isRunningInGAS = (): boolean => {
 
 export const getStoredAuthSession = (): AuthSession | null => {
   try {
-    // Purge any legacy auto-login session stored in localStorage/sessionStorage on fresh page access
-    // so accessing the web URL always requires explicit authentication on the Login Screen.
-    localStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
-    sessionStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
+    if (localStorage.getItem('fleetops_logged_out_v1') === 'true') {
+      return null;
+    }
+    const raw =
+      sessionStorage.getItem(STORAGE_KEYS.AUTH_SESSION) ||
+      localStorage.getItem(STORAGE_KEYS.AUTH_SESSION);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.userId && parsed.userRole) {
+      return {
+        ...parsed,
+        allowedTabs: normalizeAllowedModules(parsed.allowedTabs, parsed.userRole, true)
+      } as AuthSession;
+    }
     return null;
   } catch {
     return null;
@@ -849,21 +855,44 @@ export const getStoredAuthSession = (): AuthSession | null => {
 
 export const saveStoredAuthSession = (session: AuthSession | null) => {
   try {
-    // Never persist authentication sessions in localStorage across browser visits
-    localStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
     if (session) {
+      const normalizedPayload = JSON.stringify({
+        ...session,
+        allowedTabs: normalizeAllowedModules(session.allowedTabs, session.userRole, true)
+      });
       localStorage.removeItem('fleetops_logged_out_v1');
-      sessionStorage.setItem(
-        STORAGE_KEYS.AUTH_SESSION,
-        JSON.stringify({
-          ...session,
-          allowedTabs: normalizeAllowedModules(session.allowedTabs, session.userRole, true)
-        })
-      );
+      localStorage.setItem(STORAGE_KEYS.AUTH_SESSION, normalizedPayload);
+      sessionStorage.setItem(STORAGE_KEYS.AUTH_SESSION, normalizedPayload);
     } else {
       localStorage.setItem('fleetops_logged_out_v1', 'true');
+      localStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
       sessionStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
     }
+  } catch {
+    // ignore storage errors
+  }
+};
+
+export const getStoredLastTab = (): string => {
+  try {
+    const saved =
+      sessionStorage.getItem(STORAGE_KEYS.LAST_TAB) ||
+      localStorage.getItem(STORAGE_KEYS.LAST_TAB);
+    if (saved && typeof saved === 'string' && saved.trim().length > 0) {
+      return saved.trim();
+    }
+    return 'dashboard';
+  } catch {
+    return 'dashboard';
+  }
+};
+
+export const saveStoredLastTab = (tab: string) => {
+  try {
+    const cleanTab = String(tab || '').trim();
+    if (!cleanTab) return;
+    localStorage.setItem(STORAGE_KEYS.LAST_TAB, cleanTab);
+    sessionStorage.setItem(STORAGE_KEYS.LAST_TAB, cleanTab);
   } catch {
     // ignore storage errors
   }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   CreditCard,
   Landmark,
@@ -173,11 +173,35 @@ export const MasterDataHub: React.FC<MasterDataHubProps> = ({
   onOpenAddFinanceModal,
   onOpenRoleMatrix
 }) => {
-  const [activeTab, setActiveTab] = useState<MasterDataTabKey>(initialSubTab);
+  const [activeTab, setActiveTab] = useState<MasterDataTabKey>(() => {
+    if (initialSubTab && initialSubTab !== 'payment_methods') {
+      return initialSubTab;
+    }
+    try {
+      const saved = (localStorage.getItem('fleetops_master_subtab_v1') || sessionStorage.getItem('fleetops_master_subtab_v1') || '').trim() as MasterDataTabKey;
+      if (saved) return saved;
+    } catch {
+      // ignore
+    }
+    return initialSubTab;
+  });
+
+  const prevInitialMasterSubTabRef = useRef<MasterDataTabKey>(initialSubTab);
+  useEffect(() => {
+    if (initialSubTab !== prevInitialMasterSubTabRef.current) {
+      prevInitialMasterSubTabRef.current = initialSubTab;
+      setActiveTab(initialSubTab);
+    }
+  }, [initialSubTab]);
 
   useEffect(() => {
-    setActiveTab(initialSubTab);
-  }, [initialSubTab]);
+    try {
+      localStorage.setItem('fleetops_master_subtab_v1', activeTab);
+      sessionStorage.setItem('fleetops_master_subtab_v1', activeTab);
+    } catch {
+      // ignore
+    }
+  }, [activeTab]);
 
   const tabs: {
     key: MasterDataTabKey;

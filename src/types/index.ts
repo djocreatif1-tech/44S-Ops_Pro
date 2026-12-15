@@ -246,6 +246,8 @@ export interface DepositTopUpRecord {
   bankAccountName: string;
   paymentMethod: string;
   receiptProofUrl?: string;
+  receivedBy?: string;
+  approvedBy?: string;
   notes?: string;
   createdAt?: string;
 }

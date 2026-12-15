@@ -244,56 +244,152 @@ export interface AdminCashierOption {
 /**
  * Mengambil daftar pilihan Kasir Pool berdasarkan Nama dari Level Role Admin di Manajemen Pengguna.
  */
+interface StoredSessionIdentity {
+  userId?: string;
+  userName?: string;
+  userRole?: string;
+  name?: string;
+  role?: string;
+}
+
+interface StoredUserLite {
+  id?: string;
+  name?: string;
+  role?: string;
+  status?: string;
+}
+
+interface StoredStaffLite {
+  id?: string;
+  name?: string;
+  jobTitle?: string;
+  department?: string;
+  status?: string;
+}
+
+function readStoredAuthSession(): StoredSessionIdentity | null {
+  try {
+    const rawSession =
+      (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('fleetops_auth_session_v1')) ||
+      (typeof localStorage !== 'undefined' && localStorage.getItem('fleetops_auth_session_v1'));
+    if (!rawSession) return null;
+    const parsed = JSON.parse(rawSession);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredUsersLite(): StoredUserLite[] {
+  try {
+    const rawUsers = typeof localStorage !== 'undefined' ? localStorage.getItem('fleetops_users_v1') : null;
+    if (!rawUsers) return [];
+    const parsed = JSON.parse(rawUsers);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function readStoredAdminStaffLite(): StoredStaffLite[] {
+  try {
+    const rawStaff = typeof localStorage !== 'undefined' ? localStorage.getItem('fleetops_admin_staff_v1') : null;
+    if (!rawStaff) return [];
+    const parsed = JSON.parse(rawStaff);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function getRealUserLabelByRole(role: 'owner' | 'admin1' | 'admin2'): string {
+  const storedUsers = readStoredUsersLite();
+  const matched =
+    storedUsers.find((u) => (u.role || '').toLowerCase() === role && u.status !== 'inactive' && u.name) ||
+    storedUsers.find((u) => (u.role || '').toLowerCase() === role && u.name);
+  const realName = (matched?.name || getDefaultNameForRole(role)).trim();
+  return `${realName} (${getRoleLevelLabel(role)})`;
+}
+
+function getRealGudangStaffLabel(): string {
+  const staff = readStoredAdminStaffLite();
+  const gudangStaff = staff.find(
+    (s) =>
+      s &&
+      s.name &&
+      s.status !== 'inactive' &&
+      /peralatan|gudang|logistik|administrasi/i.test(`${s.jobTitle || ''} ${s.department || ''}`)
+  );
+  if (gudangStaff?.name) {
+    return gudangStaff.jobTitle ? `${gudangStaff.name} (${gudangStaff.jobTitle})` : gudangStaff.name;
+  }
+  return getRealUserLabelByRole('admin2');
+}
+
+/**
+ * Mengembalikan identitas Kasir Pool / Penginput REAL sesuai akun yang sedang login saat ini.
+ * Hanya digunakan sebagai nilai default / terkunci saat MEMBUAT data baru (bukan untuk menimpa tampilan data lama).
+ */
+export function getCurrentLoggedInCashier(activeRole?: string): string {
+  const session = readStoredAuthSession();
+  const storedUsers = readStoredUsersLite();
+
+  const sessionRole = (session?.userRole || session?.role || activeRole || 'owner').toLowerCase().trim();
+  const normalizedRole = (sessionRole === 'admin1' || sessionRole === 'admin2' || sessionRole === 'owner'
+    ? sessionRole
+    : 'owner') as 'owner' | 'admin1' | 'admin2';
+
+  const matchedSessionUser = session?.userId
+    ? storedUsers.find((u) => String(u.id || '').trim() === String(session.userId || '').trim() && u.name)
+    : undefined;
+
+  const sessionName = (matchedSessionUser?.name || session?.userName || session?.name || '').trim();
+  if (sessionName) {
+    return `${sessionName} (${getRoleLevelLabel(normalizedRole)})`;
+  }
+
+  return getRealUserLabelByRole(normalizedRole);
+}
+
+/**
+ * Mengambil daftar pilihan Kasir Pool berdasarkan Nama REAL dari Manajemen Pengguna.
+ * - Jika login sebagai Admin (admin1/admin2), daftar dibatasi hanya pada identitas Admin tersebut / Admin Kasir Pool (tidak dapat memilih Owner).
+ * - Jika login sebagai Owner, menampilkan akun Owner & seluruh akun Admin Kasir Pool real.
+ */
 export function getAdminCashierSelectOptions(activeRole?: string): AdminCashierOption[] {
-  let storedUsers: Array<{ id?: string; name?: string; role?: string; status?: string }> = [];
-  let sessionUser: { userId?: string; name?: string; role?: string } | null = null;
+  const storedUsers = readStoredUsersLite();
+  const session = readStoredAuthSession();
 
-  try {
-    const rawSession = sessionStorage.getItem('fleetops_auth_session_v1');
-    if (rawSession) {
-      sessionUser = JSON.parse(rawSession);
-    }
-  } catch {
-    // ignore
-  }
-
-  try {
-    const rawUsers = localStorage.getItem('fleetops_users_v1');
-    if (rawUsers) {
-      const parsed = JSON.parse(rawUsers);
-      if (Array.isArray(parsed)) {
-        storedUsers = parsed;
-      }
-    }
-  } catch {
-    // ignore
-  }
-
-  const effectiveRole = (sessionUser?.role || activeRole || 'owner').toLowerCase();
+  const effectiveRole = (session?.userRole || session?.role || activeRole || 'owner').toLowerCase().trim();
+  const isOwnerViewer = effectiveRole === 'owner';
   const options: AdminCashierOption[] = [];
   const seenValues = new Set<string>();
 
   const pushOption = (name: string, role: string) => {
     const cleanName = (name || '').trim();
     if (!cleanName) return;
-    const roleLabel = getRoleLevelLabel(role);
+    const normRole = role.toLowerCase().trim();
+    // Admin tidak boleh memilih atau mengatasnamakan Owner saat menginput transaksi
+    if (!isOwnerViewer && normRole === 'owner') return;
+    const roleLabel = getRoleLevelLabel(normRole);
     const value = `${cleanName} (${roleLabel})`;
     if (seenValues.has(value)) return;
     seenValues.add(value);
     const roleCode =
-      role === 'owner' ? 'OWNER' : role === 'admin1' ? 'ADMIN-1' : 'ADMIN-2';
+      normRole === 'owner' ? 'OWNER' : normRole === 'admin1' ? 'ADMIN-1' : 'ADMIN-2';
     options.push({
       value,
       label: `[${roleCode}] ${cleanName} (${roleLabel})`,
       name: cleanName,
-      role,
+      role: normRole,
       roleLabel
     });
   };
 
   // 1. Prioritaskan akun sesuai sesi login / role aktif saat ini
-  if (sessionUser?.name) {
-    pushOption(sessionUser.name, sessionUser.role || effectiveRole);
+  const sessionName = (session?.userName || session?.name || '').trim();
+  if (sessionName) {
+    pushOption(sessionName, session?.userRole || session?.role || effectiveRole);
   }
   const matchedRoleUser = storedUsers.find(
     (u) => (u.role || '').toLowerCase() === effectiveRole && u.status !== 'inactive'
@@ -304,15 +400,18 @@ export function getAdminCashierSelectOptions(activeRole?: string): AdminCashierO
     pushOption(getDefaultNameForRole(effectiveRole), effectiveRole);
   }
 
-  // 2. Tambahkan semua pengguna dari Manajemen Pengguna
+  // 2. Tambahkan semua pengguna aktif dari Manajemen Pengguna (Owner melihat semua; Admin hanya melihat role Admin)
   storedUsers.forEach((u) => {
     if (u && u.name && u.status !== 'inactive') {
       pushOption(u.name, (u.role || 'admin1').toLowerCase());
     }
   });
 
-  // 3. Pastikan ke-3 level role standar selalu tersedia jika belum ada di daftar
-  (['owner', 'admin1', 'admin2'] as const).forEach((r) => {
+  // 3. Pastikan role standar yang diizinkan selalu tersedia
+  const rolesToInclude: Array<'owner' | 'admin1' | 'admin2'> = isOwnerViewer
+    ? ['owner', 'admin1', 'admin2']
+    : ['admin1', 'admin2'];
+  rolesToInclude.forEach((r) => {
     const existingForRole = storedUsers.find((u) => (u.role || '').toLowerCase() === r);
     pushOption(existingForRole?.name || getDefaultNameForRole(r), r);
   });
@@ -321,38 +420,72 @@ export function getAdminCashierSelectOptions(activeRole?: string): AdminCashierO
 }
 
 /**
- * Menentukan nama Kasir Pool / Petugas Penyerah berdasarkan Nama dari Level Role Admin aktif.
- * Menggantikan nama dummy lama (seperti Siti Nurhaliza / Rina Anggraini) dengan nama akun admin sesuai level role-nya.
+ * Menampilkan nama REAL Kasir Pool / Penginput yang tersimpan pada sebuah catatan transaksi.
+ * TIDAK PERNAH mengganti penginput data lama dengan nama Owner / viewer yang sedang membuka halaman.
+ */
+export function resolveStoredCashierName(
+  rawStoredName?: string,
+  contextHint?: 'admin1' | 'admin2' | 'gudang' | 'owner'
+): string {
+  const raw = (rawStoredName || '').trim();
+  const lower = raw.toLowerCase();
+
+  // Tangani catatan lama kosong atau generik tanpa pernah mengatasnamakan Owner yang sedang melihat
+  if (
+    !raw ||
+    raw === '-' ||
+    lower === 'kasir' ||
+    lower === 'kasir operasional' ||
+    lower === 'kasir pool' ||
+    lower === 'admin'
+  ) {
+    if (contextHint === 'admin2') return getRealUserLabelByRole('admin2');
+    if (contextHint === 'admin1') return getRealUserLabelByRole('admin1');
+    if (contextHint === 'gudang') return getRealGudangStaffLabel();
+    if (contextHint === 'owner') return getRealUserLabelByRole('owner');
+    return 'Admin Kasir Pool';
+  }
+
+  // Pemetaan deterministik nama placeholder lama ke akun Admin/Staf REAL yang sesuai (tetap sama dilihat oleh Owner maupun Admin)
+  if (lower.includes('budi santoso')) {
+    return getRealUserLabelByRole('admin2');
+  }
+  if (lower.includes('rina anggraini') || lower.includes('siti nurhaliza')) {
+    return getRealUserLabelByRole('admin1');
+  }
+  if (lower.includes('hendra kusuma')) {
+    return getRealGudangStaffLabel();
+  }
+  if (lower.includes('hendra wijaya')) {
+    return getRealUserLabelByRole('owner');
+  }
+
+  // Jika hanya berupa nama polos yang cocok dengan pengguna terdaftar di Manajemen Pengguna, lengkapi dengan label role-nya
+  const storedUsers = readStoredUsersLite();
+  const exactUser = storedUsers.find(
+    (u) => u && u.name && u.name.trim().toLowerCase() === lower
+  );
+  if (exactUser?.name) {
+    return `${exactUser.name.trim()} (${getRoleLevelLabel(exactUser.role)})`;
+  }
+
+  return raw;
+}
+
+/**
+ * Menentukan nama Kasir Pool:
+ * - Jika `rawDisbursedBy` terisi (menampilkan data transaksi tersimpan), selalu mempertahankan penginput REAL-nya (tidak ditimpa nama viewer/Owner).
+ * - Jika `rawDisbursedBy` kosong (saat membuka form input baru), menggunakan identitas REAL user yang sedang login.
  */
 export function resolveAdminCashierByRole(
   rawDisbursedBy?: string,
   userRole?: string
 ): string {
-  const options = getAdminCashierSelectOptions(userRole);
-  const defaultByActiveRole = options[0]?.value || `${getDefaultNameForRole(userRole)} (${getRoleLevelLabel(userRole)})`;
-
   const raw = (rawDisbursedBy || '').trim();
   if (!raw || raw === '-') {
-    return defaultByActiveRole;
+    return getCurrentLoggedInCashier(userRole);
   }
-
-  const lower = raw.toLowerCase();
-  const isLegacyDummy = LEGACY_DUMMY_STAFF_NAMES.some((dummy) => lower.includes(dummy));
-  if (isLegacyDummy) {
-    return defaultByActiveRole;
-  }
-
-  // Jika nilai raw hanya berisi nama user tanpa keterangan role, lengkapi dengan level role-nya
-  const matchedOption = options.find(
-    (opt) =>
-      opt.value.toLowerCase() === lower ||
-      opt.name.toLowerCase() === lower
-  );
-  if (matchedOption) {
-    return matchedOption.value;
-  }
-
-  return raw;
+  return resolveStoredCashierName(raw);
 }
 
 export interface ResolvedDriverInfo {
@@ -1466,7 +1599,10 @@ export function downloadFinanceSlipPDF(fin: OperationalFinance): void {
     nopol: fin.nopol,
     vehicleId: fin.vehicleId
   });
-  const resolvedCashier = resolveAdminCashierByRole(fin.handoverBy);
+  const resolvedCashier = resolveStoredCashierName(
+    fin.handoverBy,
+    String(fin.id || '').startsWith('FIN-BBM-') || String(fin.id || '').startsWith('FIN-TS-') ? 'admin2' : 'admin1'
+  );
 
   const isA4 = prefs.printerType === 'laser_a4';
   const doc = new jsPDF({
@@ -1580,7 +1716,7 @@ export function downloadPocketSlipPDF(flow: DriverPocketCashFlow): void {
     nopol: flow.nopol,
     vehicleId: flow.vehicleId
   });
-  const resolvedCashier = resolveAdminCashierByRole(flow.disbursedBy);
+  const resolvedCashier = resolveStoredCashierName(flow.disbursedBy || flow.verifiedBy, 'admin2');
 
   const isA4 = prefs.printerType === 'laser_a4';
   const doc = new jsPDF({
@@ -1713,7 +1849,7 @@ export function downloadEquipmentSlipPDF(eq: EquipmentCashFlow): void {
         vehicleId: eq.vehicleId
       })
     : null;
-  const resolvedCashier = resolveAdminCashierByRole(eq.handoverBy);
+  const resolvedCashier = resolveStoredCashierName(eq.handoverBy, 'gudang');
 
   const isA4 = prefs.printerType === 'laser_a4';
   const doc = new jsPDF({
@@ -1785,7 +1921,7 @@ export function downloadEquipmentSlipPDF(eq: EquipmentCashFlow): void {
 }
 
 export function downloadDepositTopUpSlipPDF(rec: DepositTopUpRecord): void {
-  const resolvedCashier = resolveAdminCashierByRole();
+  const resolvedCashier = resolveStoredCashierName(rec.receivedBy || rec.approvedBy, 'admin1');
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a5' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const voucherNo = rec.transferProofNumber || rec.id;

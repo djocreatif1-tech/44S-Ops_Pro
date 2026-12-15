@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Wrench,
   Plus,
@@ -41,7 +41,10 @@ import {
   printElementById,
   downloadEquipmentSlipPDF,
   resolveDriverFromData,
-  resolveAdminCashierByRole
+  resolveAdminCashierByRole,
+  resolveStoredCashierName,
+  getCurrentLoggedInCashier,
+  getAdminCashierSelectOptions
 } from '../../utils/slipPrint';
 import { TablePagination } from '../Common/TablePagination';
 import { PrintOutPreviewStage } from '../Common/PrintPreviewControls';
@@ -145,10 +148,14 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
     recipientName: safeDrivers[0]?.name || '',
     recipientNip: safeDrivers[0]?.nip || '',
     recipientRole: safeDrivers[0]?.jobTitle || 'Pengemudi Utama (Driver)',
-    handoverBy: safeAdminStaff[0]?.name || 'Hendra Kusuma, A.Md. (Kepala Gudang)',
+    handoverBy: getCurrentLoggedInCashier(userRole),
     notes: '',
     date: new Date().toISOString().slice(0, 10)
   });
+
+  const isOwnerRole = userRole === 'owner';
+  const currentLoggedInCashier = getCurrentLoggedInCashier(userRole);
+  const adminCashierOptions = getAdminCashierSelectOptions(userRole);
 
   // Filtered List
   const filteredList = safeList.filter((item) => {
@@ -187,6 +194,14 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
 
   // Pagination Slice
   const totalFiltered = filteredList.length;
+  const maxPage = Math.max(1, Math.ceil(totalFiltered / pageSize));
+
+  useEffect(() => {
+    if (currentPage > maxPage) {
+      setCurrentPage(maxPage);
+    }
+  }, [currentPage, maxPage]);
+
   const paginatedList = filteredList.slice((currentPage - 1) * pageSize, currentPage * pageSize);
 
   const handleOpenAdd = () => {
@@ -214,7 +229,7 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
       recipientName: matchedDriver?.name || '',
       recipientNip: matchedDriver?.nip || '',
       recipientRole: matchedDriver?.jobTitle || 'Pengemudi Utama (Driver)',
-      handoverBy: safeAdminStaff[0]?.name || '',
+      handoverBy: currentLoggedInCashier,
       notes: '',
       date: new Date().toISOString().slice(0, 10)
     });
@@ -226,7 +241,7 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
     setEditingItem(item);
     setFormData({
       ...item,
-      handoverBy: item.handoverBy || 'Hendra Kusuma, A.Md. (Kepala Gudang)'
+      handoverBy: resolveStoredCashierName(item.handoverBy, 'gudang')
     });
     setFormError(null);
     setIsModalOpen(true);
@@ -273,9 +288,11 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
     }
 
     const matchedVeh = safeVehicles.find((v) => v.id === formData.vehicleId);
-    const nopol = matchedVeh ? matchedVeh.nopol : formData.vehicleId === 'POOL-GENERAL' ? 'KAS OPERASIONAL POOL' : 'Pool Umum';
-    const ownerCompany = matchedVeh ? matchedVeh.ownerCompany : 'PT Transindo Logistik';
     const matchedAcc = safeAccounts.find((a) => a.id === formData.accountId);
+    const nopol = matchedVeh ? matchedVeh.nopol : formData.vehicleId === 'POOL-GENERAL' ? 'KAS OPERASIONAL POOL' : 'Pool Umum';
+    const ownerCompany = matchedVeh
+      ? matchedVeh.ownerCompany
+      : matchedAcc?.companyName || formData.purchasedByCompany || editingItem?.ownerCompany || 'KAS PERALATAN';
     const accountName = matchedAcc ? matchedAcc.accountName : 'Kasir Tunai Pool (Petty Cash)';
 
     const qty = Number(formData.quantity) || 1;
@@ -297,7 +314,9 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
         recipientName: formData.recipientName || '',
         recipientNip: formData.recipientNip || '',
         recipientRole: formData.recipientRole || '',
-        handoverBy: formData.handoverBy || 'Hendra Kusuma, A.Md. (Kepala Gudang)'
+        handoverBy: isOwnerRole
+          ? (formData.handoverBy || editingItem.handoverBy || currentLoggedInCashier)
+          : (editingItem.handoverBy || currentLoggedInCashier)
       } as EquipmentCashFlow);
     } else {
       const newItem: EquipmentCashFlow = {
@@ -325,7 +344,7 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
         recipientName: formData.recipientName || '',
         recipientNip: formData.recipientNip || '',
         recipientRole: formData.recipientRole || '',
-        handoverBy: formData.handoverBy || 'Hendra Kusuma, A.Md. (Kepala Gudang)',
+        handoverBy: isOwnerRole ? (formData.handoverBy || currentLoggedInCashier) : currentLoggedInCashier,
         notes: formData.notes || '',
         createdAt: new Date().toISOString().slice(0, 10)
       };
@@ -693,11 +712,9 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
                         <div className="text-[10px] text-slate-400 truncate max-w-[140px]">
                           {item.accountName || item.paymentMethod}
                         </div>
-                        {item.handoverBy && (
-                          <div className="text-[10px] text-indigo-600 truncate max-w-[140px] mt-0.5">
-                            Serah: {item.handoverBy}
-                          </div>
-                        )}
+                        <div className="text-[10px] text-indigo-600 truncate max-w-[160px] mt-0.5" title={resolveStoredCashierName(item.handoverBy, 'gudang')}>
+                          Kasir/Serah: {resolveStoredCashierName(item.handoverBy, 'gudang')}
+                        </div>
                       </td>
 
                       <td className="py-3 px-3 text-center">
@@ -745,7 +762,7 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
                           </button>
                           <button
                             onClick={async () => {
-                              if (await confirmDelete(`Catatan Peralatan "${item.equipmentName}"`, 'Apakah Anda Yakin Ingin Menghapus Data?', `Kode: ${item.equipmentCode} • Armada: ${item.nopol || 'Gudang Pool'}`)) {
+                              if (await confirmDelete(`Catatan Peralatan "${item.equipmentName}"`, 'Apakah Anda Yakin Ingin Menghapus Data?', `No. Nota/ID: ${item.receiptNumber || item.id} • Armada: ${item.nopol || 'Gudang Pool'}`)) {
                                 onDeleteEquipment(item.id);
                               }
                             }}
@@ -1062,27 +1079,38 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
 
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Diserahkan Oleh (Petugas Gudang / Kasir)
+                      Diserahkan Oleh (Kasir Pool / Logistik){!isOwnerRole ? ' • Terkunci ke Akun Login' : ''}
                     </label>
-                    <select
-                      value={formData.handoverBy || ''}
-                      onChange={(e) => setFormData({ ...formData, handoverBy: e.target.value })}
-                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white font-medium"
-                    >
-                      <option value="Hendra Kusuma, A.Md. (Kepala Gudang)">
-                        Hendra Kusuma, A.Md. (Kepala Gudang)
-                      </option>
-                      {safeAdminStaff.map((s) => (
-                        <option key={s.id} value={`${s.name} (${s.jobTitle})`}>
-                          [{s.nikOrNip}] {s.name} ({s.jobTitle})
-                        </option>
-                      ))}
-                      {safeDrivers.map((d) => (
-                        <option key={d.id} value={`${d.name} (${d.nip || d.id})`}>
-                          [{d.nip || d.id}] {d.name} (Driver)
-                        </option>
-                      ))}
-                    </select>
+                    {!isOwnerRole ? (
+                      <input
+                        type="text"
+                        readOnly
+                        value={editingItem?.handoverBy ? resolveStoredCashierName(editingItem.handoverBy, 'gudang') : currentLoggedInCashier}
+                        className="w-full px-2.5 py-1.5 text-xs border border-blue-200 rounded-lg bg-blue-50/70 text-blue-900 font-bold cursor-not-allowed"
+                      />
+                    ) : (
+                      <select
+                        value={formData.handoverBy || currentLoggedInCashier}
+                        onChange={(e) => setFormData({ ...formData, handoverBy: e.target.value })}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white font-medium"
+                      >
+                        {adminCashierOptions.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                        {safeAdminStaff.map((s) => (
+                          <option key={s.id} value={`${s.name} (${s.jobTitle})`}>
+                            [{s.nikOrNip}] {s.name} ({s.jobTitle})
+                          </option>
+                        ))}
+                        {safeDrivers.map((d) => (
+                          <option key={d.id} value={`${d.name} (${d.nip || d.id})`}>
+                            [{d.nip || d.id}] {d.name} (Driver)
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1470,7 +1498,7 @@ export const EquipmentCashFlowManager: React.FC<EquipmentCashFlowManagerProps> =
                     <p className="text-slate-500">Diserahkan Oleh (Logistik / Kasir Pool),</p>
                     <div className="h-14"></div>
                     <p className="font-bold underline">
-                      {resolveAdminCashierByRole(printSlipItem.handoverBy, userRole)}
+                      {resolveStoredCashierName(printSlipItem.handoverBy, 'gudang')}
                     </p>
                   </div>
                 </div>

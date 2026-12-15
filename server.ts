@@ -132,6 +132,7 @@ interface CentralStateCache {
   lastFetchedAt: number;
   lastModifiedAt: string;
   fetchInFlight: Promise<Record<string, any[]> | null> | null;
+  fetchInFlightForced: boolean;
 }
 
 const centralCache: CentralStateCache = {
@@ -140,7 +141,8 @@ const centralCache: CentralStateCache = {
   version: 1,
   lastFetchedAt: 0,
   lastModifiedAt: new Date().toISOString(),
-  fetchInFlight: null
+  fetchInFlight: null,
+  fetchInFlightForced: false
 };
 
 // Server-side write lock queue (LockService equivalent for concurrent requests)
@@ -380,7 +382,11 @@ async function pullFromUpstreamGas(webAppUrl: string, spreadsheetId: string, for
   if (!webAppUrl || !webAppUrl.startsWith('http')) return centralCache.data;
 
   if (centralCache.fetchInFlight) {
-    return centralCache.fetchInFlight;
+    // Share in-flight fetch if it already satisfies forceNocache, otherwise wait and run a fresh nocache=1 fetch
+    if (!forceNocache || centralCache.fetchInFlightForced) {
+      return centralCache.fetchInFlight;
+    }
+    await centralCache.fetchInFlight.catch(() => null);
   }
 
   const fetchPromise = (async () => {
@@ -431,66 +437,88 @@ async function pullFromUpstreamGas(webAppUrl: string, spreadsheetId: string, for
     } finally {
       clearTimeout(timeoutId);
       centralCache.fetchInFlight = null;
+      centralCache.fetchInFlightForced = false;
     }
   })();
 
   centralCache.fetchInFlight = fetchPromise;
+  centralCache.fetchInFlightForced = forceNocache;
   return fetchPromise;
 }
 
 /**
  * Sends a write mutation to Google Apps Script doPost server-to-server,
- * following HTTP 302 redirects cleanly and validating JSON response.
+ * following HTTP 302 redirects cleanly and validating JSON response with 1 retry on transient failure.
  */
 async function pushToUpstreamGas(webAppUrl: string, payloadObj: Record<string, any>): Promise<{ success: boolean; result?: any; message: string }> {
   if (!webAppUrl || !webAppUrl.startsWith('http')) {
     return { success: false, message: 'URL Google Apps Script belum dikonfigurasi.' };
   }
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 35000);
-  try {
-    const bodyString = JSON.stringify(payloadObj);
-    const response = await fetch(webAppUrl, {
-      method: 'POST',
-      redirect: 'follow',
-      headers: {
-        'Content-Type': 'text/plain;charset=utf-8',
-        'Accept': 'application/json, text/plain, */*'
-      },
-      body: bodyString,
-      signal: controller.signal
-    });
+  const bodyString = JSON.stringify(payloadObj);
+  const maxAttempts = 2;
+  let lastErrorMsg = 'Gagal menyimpan ke Google Apps Script.';
 
-    const rawText = await response.text();
-    if (!response.ok) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 35000);
+    try {
+      const response = await fetch(webAppUrl, {
+        method: 'POST',
+        redirect: 'follow',
+        headers: {
+          'Content-Type': 'text/plain;charset=utf-8',
+          'Accept': 'application/json, text/plain, */*'
+        },
+        body: bodyString,
+        signal: controller.signal
+      });
+
+      const rawText = await response.text();
+      if (!response.ok) {
+        lastErrorMsg = `HTTP ${response.status} saat menyimpan ke Google Apps Script`;
+        if (response.status >= 500 && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+        return { success: false, message: lastErrorMsg };
+      }
+
+      if (rawText && rawText.trim().startsWith('{')) {
+        const parsed = JSON.parse(rawText);
+        const ok = parsed.status === 'success' || parsed.status === 200;
+        if (!ok && attempt < maxAttempts) {
+          lastErrorMsg = parsed.message || lastErrorMsg;
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+        return {
+          success: ok,
+          result: parsed,
+          message: parsed.message || 'Data berhasil disimpan ke Google Spreadsheet utama.'
+        };
+      }
+
+      return {
+        success: true,
+        message: 'Transaksi berhasil diproses oleh Google Apps Script.'
+      };
+    } catch (err) {
+      lastErrorMsg = err instanceof Error ? err.message : String(err);
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
       return {
         success: false,
-        message: `HTTP ${response.status} saat menyimpan ke Google Apps Script`
+        message: lastErrorMsg
       };
+    } finally {
+      clearTimeout(timeoutId);
     }
-
-    if (rawText && rawText.trim().startsWith('{')) {
-      const parsed = JSON.parse(rawText);
-      return {
-        success: parsed.status === 'success' || parsed.status === 200,
-        result: parsed,
-        message: parsed.message || 'Data berhasil disimpan ke Google Spreadsheet utama.'
-      };
-    }
-
-    return {
-      success: true,
-      message: 'Transaksi berhasil diproses oleh Google Apps Script.'
-    };
-  } catch (err) {
-    return {
-      success: false,
-      message: err instanceof Error ? err.message : String(err)
-    };
-  } finally {
-    clearTimeout(timeoutId);
   }
+
+  return { success: false, message: lastErrorMsg };
 }
 
 async function startServer() {
@@ -572,13 +600,13 @@ async function startServer() {
       const now = Date.now();
       const cacheAgeMs = now - centralCache.lastFetchedAt;
 
-      // If cache is empty, or forceRefresh requested without recent local writes, pull fresh from Google Spreadsheet
-      if (!centralCache.data) {
-        await pullFromUpstreamGas(webAppUrl, spreadsheetId, forceRefresh);
-      } else if (forceRefresh && cacheAgeMs > 15000) {
-        // Trigger non-blocking background refresh so user gets < 50ms response while staying synced with manual Sheet edits
-        pullFromUpstreamGas(webAppUrl, spreadsheetId, false).catch(() => {});
-      } else if (cacheAgeMs > 30000) {
+      // Always wait for active writes before force-refreshing live data from Google Spreadsheet
+      if (forceRefresh) {
+        await writeLockPromise.catch(() => {});
+        await pullFromUpstreamGas(webAppUrl, spreadsheetId, true);
+      } else if (!centralCache.data) {
+        await pullFromUpstreamGas(webAppUrl, spreadsheetId, false);
+      } else if (cacheAgeMs > 15000) {
         pullFromUpstreamGas(webAppUrl, spreadsheetId, false).catch(() => {});
       }
 
@@ -667,6 +695,9 @@ async function startServer() {
         };
 
         const upstreamRes = await pushToUpstreamGas(webAppUrl, upstreamPayload);
+        if (upstreamRes.success) {
+          centralCache.lastFetchedAt = Date.now();
+        }
         return {
           stampedData,
           upstreamRes

@@ -67,6 +67,8 @@ import {
   downloadFinanceSlipPDF,
   resolveDriverFromData,
   resolveAdminCashierByRole,
+  resolveStoredCashierName,
+  getCurrentLoggedInCashier,
   getAdminCashierSelectOptions
 } from '../../utils/slipPrint';
 import { ModuleFilterExportBar } from '../Common/ModuleFilterExportBar';
@@ -170,13 +172,35 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
   const safeDrivers = Array.isArray(drivers) ? drivers : [];
   const safeAdminStaff = Array.isArray(adminStaff) ? adminStaff : [];
 
-  const [activeSubTab, setActiveSubTab] = useState<FinanceSubTab>(initialSubTab);
+  const VALID_FINANCE_SUBTABS: FinanceSubTab[] = ['general_cash', 'driver_pocket', 'equipment_cash', 'deposits'];
+  const [activeSubTab, setActiveSubTab] = useState<FinanceSubTab>(() => {
+    try {
+      const saved = (localStorage.getItem('fleetops_finance_subtab_v1') || sessionStorage.getItem('fleetops_finance_subtab_v1') || '').trim() as FinanceSubTab;
+      if (saved && VALID_FINANCE_SUBTABS.includes(saved)) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return initialSubTab;
+  });
 
+  const prevInitialSubTabRef = useRef<FinanceSubTab>(initialSubTab);
   useEffect(() => {
-    if (initialSubTab) {
+    if (initialSubTab && initialSubTab !== prevInitialSubTabRef.current) {
+      prevInitialSubTabRef.current = initialSubTab;
       setActiveSubTab(initialSubTab);
     }
   }, [initialSubTab]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('fleetops_finance_subtab_v1', activeSubTab);
+      sessionStorage.setItem('fleetops_finance_subtab_v1', activeSubTab);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeSubTab]);
 
   const perms = getRolePermissions(userRole);
   const [cashViewMode, setCashViewMode] = useState<'transactions' | 'analytics'>('transactions');
@@ -189,6 +213,21 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
   const [filterReceipt, setFilterReceipt] = useState<'all' | 'has_receipt' | 'no_receipt' | 'verified'>('all');
   const [selectedCompanyFilter, setSelectedCompanyFilter] = useState<string>('all');
   const [selectedOwnerCompany, setSelectedOwnerCompany] = useState<string>('all');
+  const [selectedCashierFilter, setSelectedCashierFilter] = useState<string>('all');
+
+  const isOwnerRole = userRole === 'owner';
+  const currentLoggedInCashier = getCurrentLoggedInCashier(userRole);
+  const getFinanceCashierName = (f: OperationalFinance) =>
+    resolveStoredCashierName(
+      f.handoverBy,
+      String(f.id || '').startsWith('FIN-BBM-') || String(f.id || '').startsWith('FIN-TS-')
+        ? 'admin2'
+        : 'admin1'
+    );
+
+  const realCashierNames = Array.from(
+    new Set(safeFinances.filter(Boolean).map((f) => getFinanceCashierName(f)).filter(Boolean))
+  );
 
   const getFinanceOwnerCompany = (f: OperationalFinance) => {
     if (f.companyName) return f.companyName;
@@ -261,7 +300,7 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
     driverId: defaultDriverObj?.id || '',
     driverName: safeVehicles[0]?.assignedDriver || defaultDriverObj?.name || '',
     driverNip: defaultDriverObj?.nip || '',
-    handoverBy: safeAdminStaff[0]?.name || 'Rina Anggraini, S.E.',
+    handoverBy: currentLoggedInCashier,
     receivedBy: safeVehicles[0]?.assignedDriver || defaultDriverObj?.name || '',
     category: 'Uang Jalan / Sangu Supir',
     type: 'expense',
@@ -367,12 +406,14 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
   const filteredFinances = safeFinances.filter((f) => {
     if (!f) return false;
     const ownerComp = getFinanceOwnerCompany(f);
+    const realCashier = getFinanceCashierName(f);
     const q = (searchQuery || '').toLowerCase();
     const matchesSearch =
       (f.nopol || '').toLowerCase().includes(q) ||
       (f.driverName || '').toLowerCase().includes(q) ||
       (f.driverNip || '').toLowerCase().includes(q) ||
       (f.handoverBy || '').toLowerCase().includes(q) ||
+      realCashier.toLowerCase().includes(q) ||
       (f.receivedBy || '').toLowerCase().includes(q) ||
       (f.description || '').toLowerCase().includes(q) ||
       ((f.tripCode || '').toLowerCase().includes(q)) ||
@@ -411,6 +452,10 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
     const matchesOwnerCompany =
       selectedOwnerCompany === 'all' || ownerComp === selectedOwnerCompany;
 
+    // Real Kasir Pool / Inputter Filter
+    const matchesCashier =
+      selectedCashierFilter === 'all' || realCashier === selectedCashierFilter;
+
     // Receipt Filter
     let matchesReceipt = true;
     if (filterReceipt === 'has_receipt') {
@@ -432,6 +477,7 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
       matchesAccount &&
       matchesCompany &&
       matchesOwnerCompany &&
+      matchesCashier &&
       matchesReceipt &&
       matchesStartDate &&
       matchesEndDate
@@ -619,7 +665,9 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
       driverId: matchedDrv?.id || formData.driverId,
       driverName: formData.driverName || 'Admin Kasir',
       driverNip: matchedDrv?.nip || formData.driverNip,
-      handoverBy: formData.handoverBy || 'Rina Anggraini, S.E.',
+      handoverBy: isOwnerRole
+        ? (formData.handoverBy || currentLoggedInCashier)
+        : currentLoggedInCashier,
       receivedBy: formData.receivedBy || formData.driverName || 'Admin Kasir',
       category: catName as FinanceCategory,
       type: formData.type || 'expense',
@@ -663,7 +711,7 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
       ...fin,
       driverId: fin.driverId || matchedDrv?.id || '',
       driverNip: fin.driverNip || matchedDrv?.nip || '',
-      handoverBy: fin.handoverBy || 'Rina Anggraini, S.E.',
+      handoverBy: getFinanceCashierName(fin),
       receivedBy: fin.receivedBy || fin.driverName || '',
       receiptProofUrl: fin.receiptProofUrl || '',
       companyId: fin.companyId || ''
@@ -1771,6 +1819,25 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
           ))}
         </select>
 
+        {/* Filter Admin Kasir Pool (Penginput Real) */}
+        <select
+          value={selectedCashierFilter}
+          onChange={(e) => {
+            setSelectedCashierFilter(e.target.value);
+            setCurrentPage(1);
+          }}
+          className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-700 focus:outline-hidden focus:border-blue-500 font-medium"
+        >
+          <option value="all">
+            {isOwnerRole ? 'Semua Admin Kasir Pool (Real)' : 'Semua Penginput Kasir'}
+          </option>
+          {realCashierNames.map((name) => (
+            <option key={name} value={name}>
+              Kasir: {name}
+            </option>
+          ))}
+        </select>
+
         {/* Filter Bukti Nota */}
         <select
           value={filterReceipt}
@@ -1857,11 +1924,14 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                           fin.driverName
                         )}
                       </p>
-                      {(fin.handoverBy || fin.receivedBy) && (
-                        <p className="text-[10px] text-slate-400 mt-0.5">
-                          Serah Terima: <span className="font-medium text-slate-600">{fin.handoverBy || 'Kasir'}</span> → <span className="font-semibold text-emerald-700">{fin.receivedBy || fin.driverName}</span>
-                        </p>
-                      )}
+                      <p className="text-[10px] text-slate-400 mt-0.5">
+                        Kasir Pool: <span className="font-semibold text-indigo-700">{getFinanceCashierName(fin)}</span>
+                        {(fin.receivedBy || fin.driverName) && (
+                          <>
+                            {' '}→ <span className="font-semibold text-emerald-700">{fin.receivedBy || fin.driverName}</span>
+                          </>
+                        )}
+                      </p>
                     </td>
                     <td className="py-3.5 px-5">
                       <div className="flex items-center gap-1.5 flex-wrap">
@@ -2275,23 +2345,36 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="text-[10px] font-semibold text-slate-600 block mb-1">Diserahkan Oleh (Kasir Pool — Level Role Admin)</label>
-                      <input
-                        type="text"
-                        list="finance-handover-staff-list"
-                        value={formData.handoverBy || resolveAdminCashierByRole('', userRole)}
-                        onChange={(e) => setFormData({ ...formData, handoverBy: e.target.value })}
-                        placeholder="Petugas Kasir / Keuangan"
-                        className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-medium"
-                      />
-                      <datalist id="finance-handover-staff-list">
-                        {getAdminCashierSelectOptions(userRole).map((opt) => (
-                          <option key={opt.value} value={opt.value}>{opt.label}</option>
-                        ))}
-                        {safeAdminStaff.map((st) => (
-                          <option key={st.id} value={st.name}>{st.role} ({st.nip})</option>
-                        ))}
-                      </datalist>
+                      <label className="text-[10px] font-semibold text-slate-600 block mb-1">
+                        Diserahkan Oleh (Kasir Pool — Penginput Real){!isOwnerRole ? ' • Terkunci' : ''}
+                      </label>
+                      {!isOwnerRole ? (
+                        <input
+                          type="text"
+                          readOnly
+                          value={currentLoggedInCashier}
+                          className="w-full bg-blue-50/70 border border-blue-200 rounded-lg px-2.5 py-1.5 text-xs text-blue-900 font-bold cursor-not-allowed"
+                        />
+                      ) : (
+                        <>
+                          <input
+                            type="text"
+                            list="finance-handover-staff-list"
+                            value={formData.handoverBy || currentLoggedInCashier}
+                            onChange={(e) => setFormData({ ...formData, handoverBy: e.target.value })}
+                            placeholder="Petugas Kasir / Keuangan"
+                            className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-medium"
+                          />
+                          <datalist id="finance-handover-staff-list">
+                            {getAdminCashierSelectOptions(userRole).map((opt) => (
+                              <option key={opt.value} value={opt.value}>{opt.label}</option>
+                            ))}
+                            {safeAdminStaff.map((st) => (
+                              <option key={st.id} value={`${st.name} (${st.jobTitle})`}>{st.jobTitle} ({st.nikOrNip})</option>
+                            ))}
+                          </datalist>
+                        </>
+                      )}
                     </div>
                     <div>
                       <label className="text-[10px] font-semibold text-slate-600 block mb-1">Diterima Oleh (Driver/Penerima)</label>
@@ -3933,10 +4016,7 @@ export const FinanceManager: React.FC<FinanceManagerProps> = ({
                     drivers: safeDrivers,
                     vehicles
                   });
-                  const resolvedSlipCashier = resolveAdminCashierByRole(
-                    printSlipTx.handoverBy,
-                    userRole
-                  );
+                  const resolvedSlipCashier = getFinanceCashierName(printSlipTx);
 
                   return (
                     <>

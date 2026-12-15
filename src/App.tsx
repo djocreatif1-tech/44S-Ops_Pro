@@ -58,6 +58,8 @@ import {
   saveStoredAuthSession,
   getStoredIsLocked,
   saveStoredIsLocked,
+  getStoredLastTab,
+  saveStoredLastTab,
   saveStoredEquipment,
   saveStoredPocketFlows,
   saveStoredTripSheets,
@@ -80,6 +82,7 @@ import {
 import { generateAppNotifications } from './utils/notificationEngine';
 import { formatRupiah } from './utils/formatters';
 import { isTabPermitted, getRoleMeta, normalizeAllowedModules, getDefaultModulesForRole } from './utils/permissions';
+import { getCurrentLoggedInCashier } from './utils/slipPrint';
 
 // Layout & Navigation Components
 import { Header } from './components/Header';
@@ -124,19 +127,22 @@ import { showCenterCrudNotification } from './utils/dialogService';
 import { ShieldAlert, ArrowLeft, Lock } from 'lucide-react';
 
 export function App() {
-  // Authentication & Session State
-  const [authSession, setAuthSession] = useState<AuthSession | null>(null);
-  const [isLocked, setIsLocked] = useState<boolean>(false);
+  // Authentication & Session State (Persist across page reload until explicit logout)
+  const [authSession, setAuthSession] = useState<AuthSession | null>(() => getStoredAuthSession());
+  const [isLocked, setIsLocked] = useState<boolean>(() => {
+    const s = getStoredAuthSession();
+    return s ? getStoredIsLocked() : false;
+  });
   const [isUserProfileModalOpen, setIsUserProfileModalOpen] = useState<boolean>(false);
 
-  // Navigation State
-  const [currentTab, setCurrentTab] = useState<string>('dashboard');
+  // Navigation State (Restore exact last visited page across reloads)
+  const [currentTab, setCurrentTab] = useState<string>(() => getStoredLastTab() || 'dashboard');
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState<boolean>(false);
 
   // User Role & Account State
-  const [userRole, setUserRole] = useState<UserRole>('owner');
-  const [currentUserId, setCurrentUserId] = useState<string>('USR-001');
+  const [userRole, setUserRole] = useState<UserRole>(() => getStoredAuthSession()?.userRole || 'owner');
+  const [currentUserId, setCurrentUserId] = useState<string>(() => getStoredAuthSession()?.userId || 'USR-001');
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [isRoleMatrixModalOpen, setIsRoleMatrixModalOpen] = useState<boolean>(false);
 
@@ -188,42 +194,56 @@ export function App() {
   const pendingMutationsRef = useRef<number>(0);
   const mutationVersionRef = useRef<number>(0);
   const lastAutoPushTimeRef = useRef<number>(0);
+  const mutationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const latestAppDataRef = useRef<AppStoredData | null>(null);
+  const pullFromGasRef = useRef<(silent?: boolean, forceRefresh?: boolean) => Promise<boolean>>(async () => false);
 
   const hasInitializedLocalRef = useRef<boolean>(false);
 
+  // Keep latest state snapshot in a ref so async sync/CRUD callbacks never read stale render closures
+  latestAppDataRef.current = {
+    vehicles,
+    taxes,
+    fuelLogs,
+    finances,
+    timesheets,
+    maintenance,
+    drivers,
+    accounts,
+    companyDeposits,
+    notifConfig,
+    nonRentalCategories,
+    paymentMethods,
+    serviceTypes,
+    simClasses,
+    userRole,
+    users,
+    activityLogs,
+    equipment: equipmentList,
+    pocketFlows,
+    tripSheets,
+    suppliers,
+    expenseCategories,
+    adminStaff,
+    depositTopUps,
+    depositRequests,
+    sparepartInventory,
+    sparepartMovements
+  };
+
+  // Persist current active page so reloading the browser returns to the exact same page
+  useEffect(() => {
+    if (currentTab) {
+      saveStoredLastTab(currentTab);
+    }
+  }, [currentTab]);
+
   const applyCloudData = (d: any) => {
     if (!d || typeof d !== 'object') return;
-    const localCurrent: AppStoredData = hasInitializedLocalRef.current
-      ? {
-          vehicles,
-          taxes,
-          fuelLogs,
-          finances,
-          timesheets,
-          maintenance,
-          drivers,
-          accounts,
-          companyDeposits,
-          notifConfig,
-          nonRentalCategories,
-          paymentMethods,
-          serviceTypes,
-          simClasses,
-          userRole,
-          users,
-          activityLogs,
-          equipment: equipmentList,
-          pocketFlows,
-          tripSheets,
-          suppliers,
-          expenseCategories,
-          adminStaff,
-          depositTopUps,
-          depositRequests,
-          sparepartInventory,
-          sparepartMovements
-        }
-      : loadStoredData();
+    const localCurrent: AppStoredData =
+      hasInitializedLocalRef.current && latestAppDataRef.current
+        ? latestAppDataRef.current
+        : loadStoredData();
 
     // Extract any fallback master data carrier records stored in auditLogs (for backward compatibility with older GAS deployments)
     const fallbackMasterMap: Record<string, any[]> = {};
@@ -605,37 +625,45 @@ export function App() {
   };
 
   // Real-time synchronization worker (Google Spreadsheet as Primary Centralized Database)
-  const pullFromGas = async (silent = true, forceRefresh = false) => {
+  const pullFromGas = async (silent = true, forceRefresh = false): Promise<boolean> => {
     // Prevent background polling from overwriting optimistic state while an edit/delete is in flight
-    if (silent && !forceRefresh && pendingMutationsRef.current > 0) return;
+    if (silent && !forceRefresh && pendingMutationsRef.current > 0) return false;
 
     const cfg = loadGoogleSheetsConfig();
     const canSync = isRunningInGAS() || (cfg.webAppUrl && cfg.webAppUrl.startsWith('http'));
-    if (!canSync) return;
+    if (!canSync) return false;
     if (!silent) setIsSyncing(true);
     const pullStartVersion = mutationVersionRef.current;
     try {
       const res = await fetchAppDataFromGAS(cfg.webAppUrl, forceRefresh, cfg.spreadsheetId || '');
       if (silent && !forceRefresh && (pendingMutationsRef.current > 0 || mutationVersionRef.current !== pullStartVersion)) {
-        return;
+        return false;
       }
 
       if (res.success && res.data) {
         applyCloudData(res.data);
-        if (!silent) showToast('Data disinkronkan real-time dari database utama Google Sheets!');
+        if (!silent) showToast('Data berhasil diperbarui real-time dari Google Spreadsheet utama!');
+        return true;
       }
+      if (!silent) showToast(res.message || 'Gagal memuat data terbaru dari Google Spreadsheet.', 'error');
+      return false;
     } catch {
       if (!silent) showToast('Koneksi sinkronisasi gagal.', 'error');
+      return false;
     } finally {
       if (!silent) setIsSyncing(false);
     }
   };
+  pullFromGasRef.current = pullFromGas;
 
   const asArray = <T,>(val: unknown): T[] => (Array.isArray(val) ? (val as T[]) : []);
 
-  // Initialize Data from Local Storage
+  // Initialize Data from Local Storage & Restore Persisted Auth Session + Last Page
   useEffect(() => {
     const initial = loadStoredData();
+    const restoredSession = getStoredAuthSession();
+    const effectiveRole = restoredSession?.userRole || initial.userRole || 'owner';
+
     setVehicles(asArray(initial.vehicles));
     setTaxes(asArray(initial.taxes));
     setFuelLogs(asArray(initial.fuelLogs));
@@ -659,13 +687,19 @@ export function App() {
     setDepositRequests(asArray(initial.depositRequests));
     setSparepartInventory(asArray(initial.sparepartInventory));
     setSparepartMovements(asArray(initial.sparepartMovements));
-    setUserRole(initial.userRole || 'owner');
+    setUserRole(effectiveRole);
     setUsers(asArray(initial.users));
     setActivityLogs(asArray(initial.activityLogs));
-    if (Array.isArray(initial.users) && initial.users.length > 0) {
-      const activeUser = initial.users.find(u => u.role === initial.userRole) || initial.users[0];
+
+    if (restoredSession) {
+      setAuthSession(restoredSession);
+      setCurrentUserId(restoredSession.userId);
+      setIsLocked(getStoredIsLocked());
+    } else if (Array.isArray(initial.users) && initial.users.length > 0) {
+      const activeUser = initial.users.find(u => u.role === effectiveRole) || initial.users[0];
       setCurrentUserId(activeUser.id);
     }
+
     if (initial.notifConfig && typeof initial.notifConfig === 'object' && !Array.isArray(initial.notifConfig)) {
       setNotifConfig(initial.notifConfig);
     }
@@ -674,7 +708,7 @@ export function App() {
     const cfg = loadGoogleSheetsConfig();
     setGasConfig(cfg);
 
-    // Sync centralized config from server if hosted externally, then pull authoritative data from Google Spreadsheet
+    // Sync centralized config from server if hosted externally, then pull fresh authoritative data from Google Spreadsheet
     if (!isRunningInGAS()) {
       fetch('/api/gas/config')
         .then((r) => (r.ok ? r.json() : null))
@@ -693,18 +727,11 @@ export function App() {
         })
         .catch(() => {})
         .finally(() => {
-          pullFromGas(true, false);
+          pullFromGasRef.current(true, true);
         });
     } else {
-      pullFromGas(true, false);
+      pullFromGasRef.current(true, true);
     }
-
-    // Mandatory Login Gate: Always require explicit login when the web address is accessed
-    getStoredAuthSession();
-    saveStoredAuthSession(null);
-    setAuthSession(null);
-    setIsLocked(false);
-    saveStoredIsLocked(false);
   }, []);
 
   // Automatic Inactivity Session Timeout (30 minutes) to protect unattended browsers
@@ -822,13 +849,13 @@ export function App() {
     // 2. Window Visibility & Network Reconnect Listeners
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible' && gasConfig.webAppUrl && gasConfig.isConnected) {
-        pullFromGas(true, false);
+        pullFromGasRef.current(true, false);
       }
     };
 
     const handleOnlineReconnect = () => {
       if (gasConfig.webAppUrl && gasConfig.isConnected) {
-        pullFromGas(true, true);
+        pullFromGasRef.current(true, true);
       }
     };
 
@@ -839,7 +866,7 @@ export function App() {
     const pollInterval =
       gasConfig.webAppUrl && gasConfig.isConnected
         ? setInterval(() => {
-            pullFromGas(true, false);
+            pullFromGasRef.current(true, false);
           }, 20000)
         : null;
 
@@ -855,6 +882,9 @@ export function App() {
   const persistAll = (overrides: Partial<AppStoredData> = {}) => {
     const keys = Object.keys(overrides);
     if (keys.length > 0) {
+      if (latestAppDataRef.current) {
+        latestAppDataRef.current = { ...latestAppDataRef.current, ...overrides };
+      }
       saveStoredData(overrides);
     } else {
       const safeArr = <T,>(val: unknown, fallback: T[]): T[] =>
@@ -920,9 +950,9 @@ export function App() {
     details?: Record<string, any>,
     badgeType: 'success' | 'danger' | 'warning' | 'info' | 'primary' = 'info'
   ) => {
-    const activeUser = users.find(u => u.id === currentUserId) || {
+    const activeUser = users.find(u => u.id === currentUserId) || users.find(u => u.role === userRole) || {
       id: currentUserId || 'USR-CURRENT',
-      name: userRole === 'owner' ? 'H. Hendra Wijaya' : userRole === 'admin1' ? 'Rina Anggraini, S.E.' : 'Budi Santoso, S.T.',
+      name: getCurrentLoggedInCashier(userRole),
       role: userRole,
       department: userRole === 'owner' ? 'Direksi / Owner' : userRole === 'admin1' ? 'Operasional & Keuangan' : 'Armada & Logistik Lapangan'
     };
@@ -992,7 +1022,7 @@ export function App() {
     }
 
     // Immediately pull latest centralized data from Google Spreadsheet on login so User A & User B always see identical live data
-    pullFromGas(true, false);
+    pullFromGasRef.current(true, true);
   };
 
   const handleLogout = () => {
@@ -1082,8 +1112,8 @@ export function App() {
     showToast(`Peran aktif beralih ke: ${getRoleMeta(newRole).title}`, 'info');
   };
 
-  // Push to Google Sheets if configured or running inside GAS, then refresh UI from authoritative server state
-  const pushToGas = async (action: string, data: unknown) => {
+  // Push to Google Sheets sequentially via FIFO queue so multi-table CRUD mutations never race or clobber optimistic state
+  const pushToGas = (action: string, data: unknown): Promise<void> => {
     mutationVersionRef.current += 1;
     const isDeleteAction = action.toLowerCase().startsWith('delete');
     const isCreateAction = action.toLowerCase().startsWith('add') || action.toLowerCase().startsWith('save');
@@ -1110,36 +1140,48 @@ export function App() {
     const cfg = loadGoogleSheetsConfig();
     const targetUrl = (gasConfig.webAppUrl || cfg.webAppUrl || '').trim();
     const targetSpreadsheetId = (gasConfig.spreadsheetId || cfg.spreadsheetId || '').trim();
-    if (!isRunningInGAS() && (!targetUrl || !targetUrl.startsWith('http'))) return;
+    if (!isRunningInGAS() && (!targetUrl || !targetUrl.startsWith('http'))) {
+      return Promise.resolve();
+    }
 
     pendingMutationsRef.current += 1;
-    try {
-      const res = await syncToGoogleAppsScript(targetUrl, action, payloadToSend, targetSpreadsheetId);
-      if (res.success) {
-        if (trackedRecId) {
-          clearPendingMutation(trackedRecId);
-        }
-        // Immediately update UI from authoritative server state after successful add/edit/delete
-        if (res.data && typeof res.data === 'object') {
-          applyCloudData(res.data);
-          try {
-            if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
-              const bc = new BroadcastChannel('fleetops_realtime_sync');
-              bc.postMessage({ type: 'DATA_UPDATED', timestamp: Date.now() });
-              bc.close();
+
+    const queuedTask = mutationQueueRef.current
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const res = await syncToGoogleAppsScript(targetUrl, action, payloadToSend, targetSpreadsheetId);
+          if (res.success) {
+            if (trackedRecId) {
+              clearPendingMutation(trackedRecId);
             }
-          } catch {
-            // ignore
+            // Apply authoritative server state only once the final mutation in the current batch completes
+            if (pendingMutationsRef.current <= 1) {
+              if (res.data && typeof res.data === 'object') {
+                applyCloudData(res.data);
+                try {
+                  if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+                    const bc = new BroadcastChannel('fleetops_realtime_sync');
+                    bc.postMessage({ type: 'DATA_UPDATED', timestamp: Date.now() });
+                    bc.close();
+                  }
+                } catch {
+                  // ignore
+                }
+              } else {
+                await pullFromGasRef.current(true, true).catch(() => {});
+              }
+            }
           }
-        } else {
-          pullFromGas(true, true).catch(() => {});
+        } catch {
+          // keep pending mutation in queue so next sync retries
+        } finally {
+          pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
         }
-      }
-    } catch {
-      // keep pending mutation in queue so next sync retries
-    } finally {
-      pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
-    }
+      });
+
+    mutationQueueRef.current = queuedTask;
+    return queuedTask;
   };
 
   // Backward-compatible carrier backup for Master & Referensi tables in case user's deployed GAS Web App is an older version
@@ -1693,6 +1735,8 @@ export function App() {
       driverId: f.driverId,
       driverNip: f.driverNip,
       driverName: f.driverName,
+      handoverBy: getCurrentLoggedInCashier(userRole),
+      receivedBy: f.driverName,
       category: 'Biaya BBM / Solar',
       type: 'expense',
       companyId: resolved.resolvedCompanyId,
@@ -1811,8 +1855,9 @@ export function App() {
     const updated = fuelLogs.map(item => (String(item.id).trim() === targetId ? enrichedFuel : item));
     setFuelLogs(updated);
 
-    // Update linked finance record in Buku Kas Operasional
+    // Update linked finance record in Buku Kas Operasional (preserve original Admin Kasir Pool inputter)
     const linkedFinanceId = `FIN-BBM-${targetId}`;
+    const existingFinRecord = asArray<OperationalFinance>(finances).find(fin => fin.id === linkedFinanceId);
     const linkedFinance: OperationalFinance = {
       id: linkedFinanceId,
       date: f.date,
@@ -1821,6 +1866,8 @@ export function App() {
       driverId: f.driverId,
       driverNip: f.driverNip,
       driverName: f.driverName,
+      handoverBy: existingFinRecord?.handoverBy || getCurrentLoggedInCashier(userRole),
+      receivedBy: f.driverName,
       category: 'Biaya BBM / Solar',
       type: 'expense',
       companyId: newResolved.resolvedCompanyId,
@@ -1834,7 +1881,7 @@ export function App() {
       accountId: newResolved.resolvedAccountId,
       accountName: newResolved.resolvedAccountName
     };
-    const existingFin = asArray<OperationalFinance>(finances).some(fin => fin.id === linkedFinanceId);
+    const existingFin = Boolean(existingFinRecord);
     const updatedFinances = existingFin
       ? asArray<OperationalFinance>(finances).map(fin => (fin.id === linkedFinanceId ? linkedFinance : fin))
       : [linkedFinance, ...asArray<OperationalFinance>(finances)];
@@ -1945,6 +1992,7 @@ export function App() {
 
     const enrichedFinance: OperationalFinance = {
       ...fin,
+      handoverBy: fin.handoverBy && fin.handoverBy.trim() ? fin.handoverBy : getCurrentLoggedInCashier(userRole),
       accountId: resolved.resolvedAccountId || fin.accountId,
       accountName: resolved.resolvedAccountName,
       companyId: resolved.resolvedCompanyId || fin.companyId,
@@ -3628,8 +3676,14 @@ export function App() {
       safeDeposits
     });
 
+    const realDispatcher =
+      ts.dispatcherName && ts.dispatcherName.trim()
+        ? ts.dispatcherName
+        : getCurrentLoggedInCashier(userRole);
+
     const enrichedTripSheet: TripSheet = {
       ...ts,
+      dispatcherName: realDispatcher,
       companyId: resolved.resolvedCompanyId || ts.companyId,
       companyName: resolved.resolvedCompanyName || ts.companyName,
       pocketAccountId: resolved.resolvedAccountId || ts.pocketAccountId,
@@ -3674,7 +3728,7 @@ export function App() {
         driverId: ts.driverId,
         driverNip: ts.driverNip,
         driverName: ts.driverName,
-        handoverBy: ts.dispatcherName || 'Kasir Operasional',
+        handoverBy: realDispatcher,
         receivedBy: ts.driverName,
         category: 'Uang Jalan / Sangu Supir',
         type: 'expense',
@@ -3704,7 +3758,7 @@ export function App() {
         driverName: ts.driverName,
         driverPhone: ts.driverPhone,
         helperName: ts.helperName,
-        disbursedBy: ts.dispatcherName || 'Kasir Operasional',
+        disbursedBy: realDispatcher,
         receivedBy: ts.driverName,
         vehicleId: ts.vehicleId,
         nopol: ts.nopol,
@@ -3850,8 +3904,14 @@ export function App() {
     setCompanyDeposits(workingDeposits);
     saveStoredCompanyDeposits(workingDeposits);
 
+    const realDispatcher =
+      (ts.dispatcherName && ts.dispatcherName.trim()) ||
+      (oldTrip?.dispatcherName && oldTrip.dispatcherName.trim()) ||
+      getCurrentLoggedInCashier(userRole);
+
     const enrichedTripSheet: TripSheet = {
       ...ts,
+      dispatcherName: realDispatcher,
       companyId: newResolved.resolvedCompanyId || ts.companyId,
       companyName: newResolved.resolvedCompanyName || ts.companyName,
       pocketAccountId: newResolved.resolvedAccountId || ts.pocketAccountId,
@@ -3864,7 +3924,9 @@ export function App() {
     // Update linked finance record in Buku Kas Operasional
     const linkedFinanceId = `FIN-TS-${targetId}`;
     let updatedFinances = asArray<OperationalFinance>(finances);
+    let updatedPocketFlows = asArray<DriverPocketCashFlow>(pocketFlows);
     if (ts.totalPocketDisbursed > 0 && ts.pocketSettlementStatus !== 'pending') {
+      const existingFinRec = updatedFinances.find(f => f.id === linkedFinanceId);
       const linkedFinance: OperationalFinance = {
         id: linkedFinanceId,
         date: ts.departureDate,
@@ -3873,7 +3935,7 @@ export function App() {
         driverId: ts.driverId,
         driverNip: ts.driverNip,
         driverName: ts.driverName,
-        handoverBy: ts.dispatcherName || 'Kasir Operasional',
+        handoverBy: existingFinRec?.handoverBy || realDispatcher,
         receivedBy: ts.driverName,
         category: 'Uang Jalan / Sangu Supir',
         type: 'expense',
@@ -3889,12 +3951,47 @@ export function App() {
         accountId: newResolved.resolvedAccountId,
         accountName: newResolved.resolvedAccountName
       };
-      const exists = updatedFinances.some(f => f.id === linkedFinanceId);
+      const exists = Boolean(existingFinRec);
       updatedFinances = exists
         ? updatedFinances.map(f => (f.id === linkedFinanceId ? linkedFinance : f))
         : [linkedFinance, ...updatedFinances];
       setFinances(updatedFinances);
       pushToGas(exists ? 'updateFinance' : 'addFinance', linkedFinance);
+
+      // Keep linked PKT-TS-* record synchronized while preserving original Kasir Pool inputter
+      const linkedPocketId = `PKT-TS-${targetId}`;
+      const existingPocketRec = updatedPocketFlows.find(p => p.id === linkedPocketId);
+      if (existingPocketRec) {
+        const syncedPocket: DriverPocketCashFlow = {
+          ...existingPocketRec,
+          date: ts.departureDate,
+          driverId: ts.driverId,
+          driverNip: ts.driverNip,
+          driverName: ts.driverName,
+          driverPhone: ts.driverPhone,
+          helperName: ts.helperName,
+          disbursedBy: existingPocketRec.disbursedBy || realDispatcher,
+          receivedBy: ts.driverName,
+          vehicleId: ts.vehicleId,
+          nopol: ts.nopol,
+          ownerCompany: newResolved.resolvedCompanyName || ts.ownerCompany,
+          originLocation: ts.originLocation,
+          destinationLocation: ts.destinationLocation,
+          totalGiven: ts.totalPocketDisbursed,
+          actualExpense: ts.actualTripExpense || ts.totalPocketDisbursed,
+          remainingBalance: ts.pocketRemainingBalance ?? 0,
+          status: ts.pocketSettlementStatus === 'settled' ? 'settled' : 'disbursed',
+          accountId: newResolved.resolvedAccountId || existingPocketRec.accountId,
+          accountName: newResolved.resolvedAccountName,
+          sourceCompanyId: newResolved.resolvedCompanyId,
+          sourceCompanyName: newResolved.resolvedCompanyName,
+          notes: ts.notes
+        };
+        updatedPocketFlows = updatedPocketFlows.map(p => (p.id === linkedPocketId ? syncedPocket : p));
+        setPocketFlows(updatedPocketFlows);
+        saveStoredPocketFlows(updatedPocketFlows);
+        pushToGas('updatePocketFlow', syncedPocket);
+      }
     }
 
     createActivityLog(
@@ -3913,7 +4010,8 @@ export function App() {
       tripSheets: updated,
       accounts: workingAccounts,
       companyDeposits: workingDeposits,
-      finances: updatedFinances
+      finances: updatedFinances,
+      pocketFlows: updatedPocketFlows
     });
     pushToGas('updateTripSheet', enrichedTripSheet);
     showToast(`Data Trip Sheet ${ts.tripNumber}, Rekening Perusahaan & Buku Kas berhasil diperbarui!`);
@@ -4011,8 +4109,11 @@ export function App() {
       safeDeposits
     });
 
+    const realEqHandover =
+      eq.handoverBy && eq.handoverBy.trim() ? eq.handoverBy : getCurrentLoggedInCashier(userRole);
     const enrichedEq: EquipmentCashFlow = {
       ...eq,
+      handoverBy: realEqHandover,
       accountId: resolved.resolvedAccountId || eq.accountId,
       accountName: resolved.resolvedAccountName,
       purchasedByCompany: resolved.resolvedCompanyName || eq.purchasedByCompany,
@@ -4056,7 +4157,7 @@ export function App() {
         driverId: eq.recipientDriverId,
         driverName: eq.recipientName || 'Logistik Peralatan',
         driverNip: eq.recipientNip,
-        handoverBy: eq.handoverBy,
+        handoverBy: realEqHandover,
         receivedBy: eq.recipientName,
         category: 'Pembelian Peralatan & Perlengkapan',
         type: 'expense',
@@ -4312,8 +4413,11 @@ export function App() {
       safeDeposits
     });
 
+    const realDisbursedBy =
+      pf.disbursedBy && pf.disbursedBy.trim() ? pf.disbursedBy : getCurrentLoggedInCashier(userRole);
     const enrichedPf: DriverPocketCashFlow = {
       ...pf,
+      disbursedBy: realDisbursedBy,
       accountId: resolved.resolvedAccountId || pf.accountId,
       accountName: resolved.resolvedAccountName,
       sourceCompanyId: resolved.resolvedCompanyId || pf.sourceCompanyId,
@@ -4353,7 +4457,7 @@ export function App() {
         driverId: pf.driverId,
         driverName: pf.driverName,
         driverNip: pf.driverNip,
-        handoverBy: pf.disbursedBy,
+        handoverBy: realDisbursedBy,
         receivedBy: pf.receivedBy || pf.driverName,
         category: 'Uang Jalan & Saku Supir',
         type: 'expense',
@@ -5240,9 +5344,11 @@ export function App() {
     showToast('Catatan log audit operasional berhasil disimpan!');
   };
 
-  // Manual Full Sync Trigger (Real-time 2-way synchronization)
+  // Manual Refresh / Full Sync Trigger (Always awaits active local writes, then pulls latest live data from Google Spreadsheet)
   const handleManualSync = async () => {
-    if (!gasConfig.webAppUrl) {
+    const cfg = loadGoogleSheetsConfig();
+    const activeUrl = (gasConfig.webAppUrl || cfg.webAppUrl || '').trim();
+    if (!isRunningInGAS() && (!activeUrl || !activeUrl.startsWith('http'))) {
       if (userRole === 'owner' && (authSession?.userRole || userRole) === 'owner') {
         setIsDeployModalOpen(true);
       } else {
@@ -5251,37 +5357,22 @@ export function App() {
       return;
     }
     setIsSyncing(true);
-    showToast('Sinkronisasi Batch seluruh 26 tabel Operasional & Master Referensi ke Google Spreadsheet...', 'info');
+    showToast('Menyegarkan & mengambil data terbaru langsung dari Google Spreadsheet...', 'info');
     try {
-      await syncToGoogleAppsScript(gasConfig.webAppUrl, 'bulkSync', {
-        vehicles,
-        taxes,
-        fuelLogs,
-        finances,
-        pocketFlows,
-        equipmentFlows: equipmentList,
-        tripSheets,
-        timesheets,
-        maintenance,
-        sparepartInventory,
-        sparepartMovements,
-        drivers,
-        accounts,
-        companyDeposits,
-        adminStaff,
-        suppliers,
-        expenseCategories,
-        paymentMethods,
-        serviceTypes,
-        simClasses,
-        nonRentalCategories,
-        depositTopUps,
-        depositRequests,
-        users,
-        auditLogs: activityLogs.slice(0, 250)
-      });
-      await pullFromGas(true);
-      showToast('Sinkronisasi seluruh tabel Operasional & Master Referensi ke Google Spreadsheet berhasil!');
+      // Ensure any pending local CRUD saves finish writing to Google Spreadsheet first
+      await mutationQueueRef.current.catch(() => {});
+      const ok = await pullFromGasRef.current(false, true);
+      if (ok) {
+        try {
+          if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+            const bc = new BroadcastChannel('fleetops_realtime_sync');
+            bc.postMessage({ type: 'DATA_UPDATED', timestamp: Date.now() });
+            bc.close();
+          }
+        } catch {
+          // ignore
+        }
+      }
     } catch {
       showToast('Gagal terhubung ke Apps Script. Periksa URL Web App.', 'error');
     } finally {
@@ -5455,7 +5546,7 @@ export function App() {
                     onUpdateVehicle={handleUpdateVehicle}
                     onDeleteVehicle={handleDeleteVehicle}
                     onSelectVehicleForDetail={setSelectedVehicleForDetail}
-                    onSyncSpreadsheet={() => pullFromGas(false)}
+                    onSyncSpreadsheet={() => pullFromGasRef.current(false, true)}
                     isSyncing={isSyncing}
                   />
                 )}
@@ -5891,7 +5982,7 @@ export function App() {
             setGasConfig(cfg);
             saveGoogleSheetsConfig(cfg);
             if (cfg.webAppUrl && cfg.webAppUrl.startsWith('http')) {
-              pullFromGas(false);
+              pullFromGasRef.current(false, true);
             }
             showToast('Konfigurasi Google Apps Script tersimpan!');
           }}

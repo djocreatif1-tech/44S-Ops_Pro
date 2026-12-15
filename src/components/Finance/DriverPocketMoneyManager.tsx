@@ -45,6 +45,8 @@ import {
   downloadPocketSlipPDF,
   resolveDriverFromData,
   resolveAdminCashierByRole,
+  resolveStoredCashierName,
+  getCurrentLoggedInCashier,
   getAdminCashierSelectOptions
 } from '../../utils/slipPrint';
 import { TablePagination } from '../Common/TablePagination';
@@ -96,6 +98,7 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
   const [driverFilter, setDriverFilter] = useState<string>('all');
   const [vehicleFilter, setVehicleFilter] = useState<string>('all');
   const [companyFilter, setCompanyFilter] = useState<string>('all');
+  const [cashierFilter, setCashierFilter] = useState<string>('all');
   const [modalCompanyFilter, setModalCompanyFilter] = useState<string>('all');
 
   // Pagination
@@ -111,15 +114,38 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
   const [receiptZoom, setReceiptZoom] = useState(1);
   const [formError, setFormError] = useState<string | null>(null);
 
+  const isOwnerRole = userRole === 'owner';
   const defaultResolvedDriver = resolveDriverFromData({
     drivers: safeDrivers,
     vehicles: safeVehicles
   });
-  const defaultResolvedCashier = resolveAdminCashierByRole('', userRole);
+  const currentLoggedInCashier = getCurrentLoggedInCashier(userRole);
+  const defaultResolvedCashier = currentLoggedInCashier;
   const adminCashierOptions = useMemo(
     () => getAdminCashierSelectOptions(userRole),
     [userRole]
   );
+
+  // Daftar & rekap real semua Admin Kasir Pool yang menginput data
+  const cashierSummaries = useMemo(() => {
+    const map = new Map<string, { name: string; count: number; totalGiven: number }>();
+    safeFlows.forEach((f) => {
+      if (!f) return;
+      const realCashier = resolveStoredCashierName(f.disbursedBy || f.verifiedBy, 'admin2');
+      const existing = map.get(realCashier);
+      if (existing) {
+        existing.count += 1;
+        existing.totalGiven += Number(f.totalGiven) || 0;
+      } else {
+        map.set(realCashier, {
+          name: realCashier,
+          count: 1,
+          totalGiven: Number(f.totalGiven) || 0
+        });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => b.count - a.count);
+  }, [safeFlows]);
 
   // Form State: Add Pocket Flow
   const [formData, setFormData] = useState<Partial<DriverPocketCashFlow>>({
@@ -225,6 +251,7 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
   // Filtering
   const filteredFlows = safeFlows.filter((flow) => {
     if (!flow) return false;
+    const realCashier = resolveStoredCashierName(flow.disbursedBy || flow.verifiedBy, 'admin2');
     const q = searchQuery.toLowerCase().trim();
     const matchesSearch =
       !q ||
@@ -233,7 +260,8 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
       (flow.tripCode && flow.tripCode.toLowerCase().includes(q)) ||
       (flow.nopol && flow.nopol.toLowerCase().includes(q)) ||
       (flow.originLocation && flow.originLocation.toLowerCase().includes(q)) ||
-      (flow.destinationLocation && flow.destinationLocation.toLowerCase().includes(q));
+      (flow.destinationLocation && flow.destinationLocation.toLowerCase().includes(q)) ||
+      realCashier.toLowerCase().includes(q);
 
     const matchesStatus = statusFilter === 'all' || flow.status === statusFilter;
     const matchesDriver = driverFilter === 'all' || flow.driverName === driverFilter;
@@ -242,8 +270,9 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
       companyFilter === 'all' ||
       flow.sourceCompanyName === companyFilter ||
       flow.ownerCompany === companyFilter;
+    const matchesCashier = cashierFilter === 'all' || realCashier === cashierFilter;
 
-    return matchesSearch && matchesStatus && matchesDriver && matchesVehicle && matchesCompany;
+    return matchesSearch && matchesStatus && matchesDriver && matchesVehicle && matchesCompany && matchesCashier;
   });
 
   // Metrics
@@ -277,7 +306,7 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
       drivers: safeDrivers,
       vehicles: safeVehicles
     });
-    const resolvedCashier = resolveAdminCashierByRole('', userRole);
+    const resolvedCashier = getCurrentLoggedInCashier(userRole);
     const targetComp = initialVeh?.ownerCompany || 'PT Transindo Logistik';
     
     // Temukan akun kas default berdasarkan perusahaan kendaraan atau akun pertama
@@ -364,7 +393,9 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
       driverName: formData.driverName.trim(),
       driverPhone: formData.driverPhone || matchedDriver?.phone || '',
       helperName: formData.helperName || '',
-      disbursedBy: resolveAdminCashierByRole(formData.disbursedBy, userRole),
+      disbursedBy: isOwnerRole
+        ? resolveAdminCashierByRole(formData.disbursedBy, userRole)
+        : getCurrentLoggedInCashier(userRole),
       receivedBy: formData.driverName.trim(),
       vehicleId: formData.vehicleId || safeVehicles[0]?.id || '',
       nopol,
@@ -391,7 +422,9 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
       notes: formData.notes || '',
       receiptProofUrl: formData.receiptProofUrl || SAMPLE_RECEIPT_IMAGE,
       isReceiptVerified: true,
-      verifiedBy: formData.disbursedBy || `Kasir Pool (${userRole.toUpperCase()})`,
+      verifiedBy: isOwnerRole
+        ? resolveAdminCashierByRole(formData.disbursedBy, userRole)
+        : getCurrentLoggedInCashier(userRole),
       verifiedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
       createdAt: new Date().toISOString().slice(0, 10)
     };
@@ -667,6 +700,74 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
             );
           })}
         </div>
+        {/* Rekap & Filter Inputan Real per Admin Kasir Pool (Pembeda Tampilan Owner vs Admin) */}
+        <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
+          <span className={`text-[10px] font-bold uppercase tracking-wider mr-1 px-2 py-0.5 rounded-md border ${
+            isOwnerRole
+              ? 'bg-amber-50 text-amber-800 border-amber-200'
+              : 'bg-blue-50 text-blue-800 border-blue-200'
+          }`}>
+            {isOwnerRole
+              ? 'Tampilan Owner • Real Inputan Admin Kasir Pool:'
+              : 'Akses Admin Kasir Pool:'}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setCashierFilter('all');
+              setCurrentPage(1);
+            }}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition border cursor-pointer ${
+              cashierFilter === 'all'
+                ? 'bg-slate-800 text-white border-slate-900 shadow-2xs'
+                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            Semua Kasir ({safeFlows.length})
+          </button>
+          {!isOwnerRole && (
+            <button
+              type="button"
+              onClick={() => {
+                setCashierFilter(cashierFilter === currentLoggedInCashier ? 'all' : currentLoggedInCashier);
+                setCurrentPage(1);
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition border cursor-pointer ${
+                cashierFilter === currentLoggedInCashier
+                  ? 'bg-blue-600 text-white border-blue-700 shadow-2xs'
+                  : 'bg-blue-50/70 text-blue-700 border-blue-200 hover:bg-blue-100'
+              }`}
+            >
+              Inputan Saya ({safeFlows.filter((f) => resolveStoredCashierName(f.disbursedBy || f.verifiedBy, 'admin2') === currentLoggedInCashier).length})
+            </button>
+          )}
+          {cashierSummaries.map((cs) => {
+            const isActive = cashierFilter === cs.name;
+            return (
+              <button
+                key={cs.name}
+                type="button"
+                onClick={() => {
+                  setCashierFilter(isActive ? 'all' : cs.name);
+                  setCurrentPage(1);
+                }}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition border flex items-center gap-1.5 cursor-pointer ${
+                  isActive
+                    ? 'bg-indigo-600 text-white border-indigo-700 shadow-2xs'
+                    : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40'
+                }`}
+              >
+                <span>{cs.name}</span>
+                <span className={`px-1.5 py-0.2 rounded text-[10px] font-mono ${isActive ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'}`}>
+                  {cs.count}
+                </span>
+                <span className={`font-mono text-[10px] ${isActive ? 'text-amber-200' : 'text-emerald-700'}`}>
+                  {formatRupiah(cs.totalGiven)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
         </>
         )}
       </div>
@@ -737,9 +838,9 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
                     drivers: safeDrivers,
                     vehicles: safeVehicles
                   });
-                  const resolvedRowCashier = resolveAdminCashierByRole(
-                    flow.disbursedBy,
-                    userRole
+                  const resolvedRowCashier = resolveStoredCashierName(
+                    flow.disbursedBy || flow.verifiedBy,
+                    'admin2'
                   );
                   const displayNip = resolvedRowDriver.nip;
 
@@ -1086,25 +1187,41 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
                 })()}
 
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                    Diserahkan Oleh (Kasir Pool — Berdasarkan Nama &amp; Level Role Admin) *
-                  </label>
-                  <select
-                    value={resolveAdminCashierByRole(formData.disbursedBy, userRole)}
-                    onChange={(e) => setFormData({ ...formData, disbursedBy: e.target.value })}
-                    className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white font-medium"
-                  >
-                    {adminCashierOptions.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                    {safeAdminStaff.map((s) => (
-                      <option key={s.id} value={`${s.name} (${s.jobTitle})`}>
-                        [{s.nikOrNip}] {s.name} ({s.jobTitle})
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-[11px] font-semibold text-slate-700">
+                      Diserahkan Oleh (Kasir Pool — Sesuai Akun Penginput Real) *
+                    </label>
+                    {!isOwnerRole && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
+                        Terkunci ke Akun Login Admin
+                      </span>
+                    )}
+                  </div>
+                  {!isOwnerRole ? (
+                    <input
+                      type="text"
+                      readOnly
+                      value={currentLoggedInCashier}
+                      className="w-full px-3 py-1.5 text-xs border border-blue-200 rounded-lg bg-blue-50/60 text-blue-900 font-bold cursor-not-allowed"
+                    />
+                  ) : (
+                    <select
+                      value={formData.disbursedBy || currentLoggedInCashier}
+                      onChange={(e) => setFormData({ ...formData, disbursedBy: e.target.value })}
+                      className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white font-medium"
+                    >
+                      {adminCashierOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                      {safeAdminStaff.map((s) => (
+                        <option key={s.id} value={`${s.name} (${s.jobTitle})`}>
+                          [{s.nikOrNip}] {s.name} ({s.jobTitle})
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
               </div>
 
@@ -1690,9 +1807,9 @@ export const DriverPocketMoneyManager: React.FC<DriverPocketMoneyManagerProps> =
                   drivers: safeDrivers,
                   vehicles: safeVehicles
                 });
-                const resolvedSlipCashier = resolveAdminCashierByRole(
-                  selectedFlow.disbursedBy,
-                  userRole
+                const resolvedSlipCashier = resolveStoredCashierName(
+                  selectedFlow.disbursedBy || selectedFlow.verifiedBy,
+                  'admin2'
                 );
 
                 return (

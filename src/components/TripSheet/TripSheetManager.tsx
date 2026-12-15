@@ -46,6 +46,10 @@ import { SAMPLE_RECEIPT_IMAGE } from '../../data/initialData';
 import { ModuleAnalyticsPanel } from '../Common/ModuleAnalyticsPanel';
 import { BarChart3, ListFilter } from 'lucide-react';
 import { confirmDelete } from '../../utils/dialogService';
+import {
+  getCurrentLoggedInCashier,
+  resolveStoredCashierName
+} from '../../utils/slipPrint';
 
 interface TripSheetManagerProps {
   tripSheets: TripSheet[];
@@ -220,7 +224,7 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
       driverNip: d?.nip || '',
       driverPhone: d?.phone || v?.driverPhone || '',
       helperName: d?.helperName || '',
-      dispatcherName: '',
+      dispatcherName: getCurrentLoggedInCashier(userRole),
       clientCompany: matchedDep?.companyName || v?.ownerCompany || '',
       recipientCompany: '',
       originLocation: '',
@@ -358,7 +362,10 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
         driverNip: formData.driverNip,
         driverPhone: formData.driverPhone || '',
         helperName: formData.helperName || '',
-        dispatcherName: formData.dispatcherName || 'Budi Santoso, S.T.',
+        dispatcherName:
+          userRole !== 'owner'
+            ? getCurrentLoggedInCashier(userRole)
+            : (formData.dispatcherName || getCurrentLoggedInCashier(userRole)),
         clientCompany: formData.clientCompany || matchedDeposit?.companyName || 'Perusahaan Klien',
         recipientCompany: formData.recipientCompany || 'Penerima Kargo',
         originLocation: formData.originLocation || 'Lokasi Muat',
@@ -756,6 +763,9 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
                         ) : (
                           <div className="text-[10px] text-slate-400 mt-0.5">Tanpa kernet</div>
                         )}
+                        <div className="text-[10px] text-indigo-700 font-medium mt-0.5">
+                          Kasir/Input: {resolveStoredCashierName(trip.dispatcherName, 'admin2')}
+                        </div>
                       </td>
 
                       <td className="py-3 px-4">
@@ -1545,7 +1555,7 @@ export const TripSheetManager: React.FC<TripSheetManagerProps> = ({
                   <div>
                     <p className="text-slate-500">Diserahkan (Dispatcher),</p>
                     <div className="h-16"></div>
-                    <p className="font-bold underline">{printTrip.dispatcherName || 'Budi Santoso, S.T.'}</p>
+                    <p className="font-bold underline">{resolveStoredCashierName(printTrip.dispatcherName, 'admin2')}</p>
                   </div>
                 </div>
 

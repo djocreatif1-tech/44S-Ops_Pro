@@ -165,25 +165,42 @@ export default async function handler(req, res) {
         data: stampedData
       };
 
-      const upstreamRes = await fetch(webAppUrl, {
-        method: 'POST',
-        redirect: 'follow',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8',
-          Accept: 'application/json, text/plain, */*'
-        },
-        body: JSON.stringify(upstreamPayload)
-      });
+      let upstreamRes;
+      let rawText = '';
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        upstreamRes = await fetch(webAppUrl, {
+          method: 'POST',
+          redirect: 'follow',
+          headers: {
+            'Content-Type': 'text/plain;charset=utf-8',
+            Accept: 'application/json, text/plain, */*'
+          },
+          body: JSON.stringify(upstreamPayload)
+        });
+        rawText = await upstreamRes.text();
+        if (upstreamRes.ok || attempt === 2) break;
+        await new Promise((r) => setTimeout(r, 700));
+      }
 
-      const rawText = await upstreamRes.text();
+      if (!upstreamRes || !upstreamRes.ok) {
+        return res.status(upstreamRes ? upstreamRes.status : 502).json({
+          status: 'error',
+          success: false,
+          action,
+          message: `HTTP ${upstreamRes ? upstreamRes.status : 502} saat menyimpan ke Google Apps Script`,
+          timestamp: nowIso
+        });
+      }
+
       let parsed = {};
       if (rawText && rawText.trim().startsWith('{')) {
         parsed = JSON.parse(rawText);
       }
 
-      return res.status(200).json({
-        status: 'success',
-        success: true,
+      const isOk = parsed.status === undefined || parsed.status === 'success' || parsed.status === 200;
+      return res.status(isOk ? 200 : 502).json({
+        status: isOk ? 'success' : 'error',
+        success: isOk,
         action,
         spreadsheetId,
         record: stampedData,
