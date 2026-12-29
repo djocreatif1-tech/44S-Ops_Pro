@@ -118,7 +118,7 @@ import { UserManager } from './components/Users/UserManager';
 import { ActivityLogManager } from './components/Logs/ActivityLogManager';
 
 // Modals
-import { AppsScriptDeployModal } from './components/AppsScript/AppsScriptDeployModal';
+import { AppsScriptDeployModal, DeployModalTab } from './components/AppsScript/AppsScriptDeployModal';
 import { NotificationConfigModal } from './components/Notifications/NotificationConfigModal';
 import { NotificationCenterPanel } from './components/Notifications/NotificationCenterPanel';
 import { RolePermissionsModal } from './components/Common/RolePermissionsModal';
@@ -187,6 +187,7 @@ export function App() {
   // Modal States
   const [selectedVehicleForDetail, setSelectedVehicleForDetail] = useState<Vehicle | null>(null);
   const [isDeployModalOpen, setIsDeployModalOpen] = useState<boolean>(false);
+  const [deployModalInitialTab, setDeployModalInitialTab] = useState<DeployModalTab>('kode');
   const [isNotifConfigOpen, setIsNotifConfigOpen] = useState<boolean>(false);
   const [isNotifPanelOpen, setIsNotifPanelOpen] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
@@ -767,6 +768,9 @@ export function App() {
     const matchedUser =
       (currentUserId ? users.find((u) => u && String(u.id).trim() === String(currentUserId).trim()) : undefined) ||
       (authSession?.userId ? users.find((u) => u && String(u.id).trim() === String(authSession.userId).trim()) : undefined) ||
+      (authSession?.username
+        ? users.find((u) => u && String(u.username || '').toLowerCase() === String(authSession.username).toLowerCase())
+        : undefined) ||
       users.find((u) => u && u.role === userRole && u.status === 'active') ||
       users.find((u) => u && u.role === userRole);
 
@@ -802,7 +806,11 @@ export function App() {
         saveStoredAuthSession(syncedSession);
       }
     }
-  }, [users, currentUserId, userRole]);
+
+    if (authoritativeTabs.length > 0 && !isTabPermitted(matchedUser.role, currentTab, authoritativeTabs)) {
+      setCurrentTab(authoritativeTabs[0]);
+    }
+  }, [users, currentUserId, userRole, currentTab]);
 
   // Multi-Device & Multi-Tab Real-time Synchronization Listeners (HP & PC)
   useEffect(() => {
@@ -1211,8 +1219,15 @@ export function App() {
   // Generated Notifications
   const activeNotifications = generateAppNotifications(vehicles, taxes, maintenance, fuelLogs, notifConfig);
 
-  // Current User Object
-  const currentUser = users.find(u => u.id === currentUserId) || users.find(u => u.role === userRole) || users[0];
+  // Current User Object (strictly match active user; never fall back to users[0] Owner)
+  const currentUser =
+    (currentUserId ? users.find(u => u && String(u.id).trim() === String(currentUserId).trim()) : undefined) ||
+    (authSession?.userId ? users.find(u => u && String(u.id).trim() === String(authSession.userId).trim()) : undefined) ||
+    (authSession?.username
+      ? users.find(u => u && String(u.username || '').toLowerCase() === String(authSession.username).toLowerCase())
+      : undefined) ||
+    users.find(u => u && u.role === userRole && u.status === 'active') ||
+    users.find(u => u && u.role === userRole);
 
   // --- Handlers: Vehicles ---
   const handleAddVehicle = (v: Vehicle) => {
@@ -5215,12 +5230,11 @@ export function App() {
     setUsers(updated);
     saveStoredUserAccounts(updated);
 
-    // If current session is updated (or matches active userId / role), sync session data immediately
+    // Only sync active session if the edited record is the currently active user account
     if (
       authSession &&
-      (authSession.userId === normalizedUser.id ||
-        currentUserId === normalizedUser.id ||
-        userRole === normalizedUser.role)
+      (String(authSession.userId).trim() === targetId ||
+        String(currentUserId).trim() === targetId)
     ) {
       const updatedSession: AuthSession = {
         ...authSession,
@@ -5434,6 +5448,13 @@ export function App() {
       <Header
         onOpenDeployModal={() => {
           if (userRole === 'owner' && (authSession?.userRole || userRole) === 'owner') {
+            setDeployModalInitialTab('kode');
+            setIsDeployModalOpen(true);
+          }
+        }}
+        onOpenBackupModal={() => {
+          if (userRole === 'owner' && (authSession?.userRole || userRole) === 'owner') {
+            setDeployModalInitialTab('backup');
             setIsDeployModalOpen(true);
           }
         }}
@@ -5500,11 +5521,11 @@ export function App() {
                 </div>
                 <div className="flex justify-center gap-3 pt-2">
                   <button
-                    onClick={() => setCurrentTab('dashboard')}
+                    onClick={() => setCurrentTab(activeAllowedTabs[0] || 'dashboard')}
                     className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-sm transition flex items-center gap-2"
                   >
                     <ArrowLeft className="w-4 h-4" />
-                    <span>Kembali ke Dasbor Utama</span>
+                    <span>Kembali ke Modul Aktif</span>
                   </button>
                   <button
                     onClick={() => setIsRoleMatrixModalOpen(true)}
@@ -5946,6 +5967,8 @@ export function App() {
         onSelectTab={setCurrentTab}
         onOpenMenu={() => setIsMobileSidebarOpen(true)}
         activeNotifCount={activeNotifications.length}
+        userRole={userRole}
+        allowedTabs={activeAllowedTabs}
       />
 
       {/* User Profile & Security Modal */}
@@ -5977,6 +6000,8 @@ export function App() {
         <AppsScriptDeployModal
           isOpen={isDeployModalOpen}
           onClose={() => setIsDeployModalOpen(false)}
+          userRole={userRole}
+          initialTab={deployModalInitialTab}
           config={gasConfig}
           onSaveConfig={(cfg) => {
             setGasConfig(cfg);
@@ -6034,6 +6059,7 @@ export function App() {
         onClose={() => setIsRoleMatrixModalOpen(false)}
         currentRole={userRole}
         onSelectRole={handleRoleChange}
+        users={users}
       />
     </div>
   );

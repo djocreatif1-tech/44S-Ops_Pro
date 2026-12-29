@@ -192,7 +192,7 @@ export const UserManager: React.FC<UserManagerProps> = ({
   const handleOpenEdit = (user: UserAccount) => {
     setErrorBanner(null);
     setSelectedUser(user);
-    const userModules = normalizeAllowedModules(user.allowedTabs, user.role);
+    const userModules = normalizeAllowedModules(user.allowedTabs, user.role, Array.isArray(user.allowedTabs));
 
     setFormData({
       name: user.name,
@@ -214,7 +214,7 @@ export const UserManager: React.FC<UserManagerProps> = ({
     setErrorBanner(null);
     setQuickTargetUser(user);
     setQuickTargetRole(user.role);
-    const currentActive = normalizeAllowedModules(user.allowedTabs, user.role);
+    const currentActive = normalizeAllowedModules(user.allowedTabs, user.role, Array.isArray(user.allowedTabs));
     setQuickModules(currentActive);
     setIsQuickModulesModalOpen(true);
   };
@@ -623,7 +623,7 @@ export const UserManager: React.FC<UserManagerProps> = ({
                   const meta = getRoleMeta(user.role);
                   const Icon = getRoleIcon(user.role);
                   const isCurrentActive = currentUserId ? currentUserId === user.id : currentUserRole === user.role;
-                  const activeModulesList = normalizeAllowedModules(user.allowedTabs, user.role);
+                  const activeModulesList = normalizeAllowedModules(user.allowedTabs, user.role, Array.isArray(user.allowedTabs));
                   const activeCount = activeModulesList.length;
 
                   return (

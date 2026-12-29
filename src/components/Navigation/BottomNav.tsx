@@ -8,9 +8,17 @@ import {
   Fuel,
   Wrench,
   Layers,
-  FileCheck2
+  FileCheck2,
+  FileText,
+  Coins,
+  Package,
+  Users,
+  FileBarChart,
+  ShieldCheck,
+  History
 } from 'lucide-react';
 import { UserRole } from '../../types';
+import { isTabPermitted } from '../../utils/permissions';
 
 interface BottomNavProps {
   currentTab: string;
@@ -18,6 +26,7 @@ interface BottomNavProps {
   onOpenMenu: () => void;
   activeNotifCount?: number;
   userRole?: UserRole;
+  allowedTabs?: string[];
 }
 
 export const BottomNav: React.FC<BottomNavProps> = ({
@@ -25,33 +34,50 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   onSelectTab,
   onOpenMenu,
   activeNotifCount = 0,
-  userRole = 'owner'
+  userRole = 'owner',
+  allowedTabs
 }) => {
-  const getNavItems = () => {
+  const allCandidates: { id: string; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+    { id: 'dashboard', label: 'Dasbor', icon: LayoutDashboard },
+    { id: 'vehicles', label: 'Armada', icon: Truck },
+    { id: 'tax', label: 'Pajak/KIR', icon: FileCheck2 },
+    { id: 'fuel', label: 'BBM Solar', icon: Fuel },
+    { id: 'timesheet', label: 'Timesheet', icon: Clock },
+    { id: 'tripsheet', label: 'Trip Sheet', icon: FileText },
+    { id: 'finance', label: 'Keuangan', icon: Wallet },
+    { id: 'finance_pocket', label: 'Saku Driver', icon: Coins },
+    { id: 'finance_equipment', label: 'Peralatan', icon: Wrench },
+    { id: 'maintenance', label: 'Bengkel', icon: Wrench },
+    { id: 'sparepart_inventory', label: 'Sparepart', icon: Package },
+    { id: 'drivers', label: 'Driver', icon: Users },
+    { id: 'reports', label: 'Laporan', icon: FileBarChart },
+    { id: 'master_hub', label: 'Master Ref', icon: Layers },
+    { id: 'users', label: 'Akun', icon: ShieldCheck },
+    { id: 'activity_log', label: 'Log Audit', icon: History }
+  ];
+
+  const getPriorityIds = (): string[] => {
     switch (userRole) {
       case 'admin1':
-        return [
-          { id: 'dashboard', label: 'Dasbor', icon: LayoutDashboard },
-          { id: 'finance', label: 'Keuangan', icon: Wallet },
-          { id: 'maintenance', label: 'Bengkel', icon: Wrench },
-          { id: 'master_hub', label: 'Master Ref', icon: Layers },
-        ];
+        return ['dashboard', 'finance', 'maintenance', 'master_hub'];
       case 'admin2':
-        return [
-          { id: 'dashboard', label: 'Dasbor', icon: LayoutDashboard },
-          { id: 'vehicles', label: 'Armada', icon: Truck },
-          { id: 'tax', label: 'Pajak/KIR', icon: FileCheck2 },
-          { id: 'fuel', label: 'BBM Solar', icon: Fuel },
-        ];
+        return ['dashboard', 'vehicles', 'tax', 'fuel'];
       case 'owner':
       default:
-        return [
-          { id: 'dashboard', label: 'Dasbor', icon: LayoutDashboard },
-          { id: 'vehicles', label: 'Armada', icon: Truck },
-          { id: 'finance', label: 'Keuangan', icon: Wallet },
-          { id: 'master_hub', label: 'Master Ref', icon: Layers },
-        ];
+        return ['dashboard', 'vehicles', 'finance', 'master_hub'];
     }
+  };
+
+  const getNavItems = () => {
+    const permitted = allCandidates.filter(item => isTabPermitted(userRole, item.id, allowedTabs));
+    const priorityIds = getPriorityIds();
+    const sorted = [
+      ...priorityIds
+        .map(id => permitted.find(item => item.id === id))
+        .filter((item): item is (typeof allCandidates)[number] => Boolean(item)),
+      ...permitted.filter(item => !priorityIds.includes(item.id))
+    ];
+    return sorted.slice(0, 4);
   };
 
   const navItems = getNavItems();

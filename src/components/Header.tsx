@@ -16,13 +16,15 @@ import {
   LogOut,
   User,
   KeyRound,
-  ShieldAlert
+  ShieldAlert,
+  FileSpreadsheet
 } from 'lucide-react';
 import { UserRole, AuthSession, UserAccount } from '../types';
 import { getRoleMeta } from '../utils/permissions';
 
 interface HeaderProps {
   onOpenDeployModal: () => void;
+  onOpenBackupModal?: () => void;
   isConnected: boolean;
   lastSyncTime?: string;
   onTriggerSync: () => void;
@@ -44,6 +46,7 @@ interface HeaderProps {
 
 export const Header: React.FC<HeaderProps> = ({
   onOpenDeployModal,
+  onOpenBackupModal,
   isConnected,
   onTriggerSync,
   isSyncing,
@@ -262,6 +265,19 @@ export const Header: React.FC<HeaderProps> = ({
                   >
                     <ShieldCheck className="w-4 h-4 text-slate-500" />
                     <span>Matriks Batasan Hak Akses</span>
+                  </button>
+                )}
+
+                {onOpenBackupModal && effectiveRole === 'owner' && userRole === 'owner' && (
+                  <button
+                    onClick={() => {
+                      setIsUserMenuOpen(false);
+                      onOpenBackupModal();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-xl flex items-center gap-2.5 font-medium text-emerald-700 hover:bg-emerald-50 transition cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                    <span>Pengaturan &amp; Backup Database (CSV)</span>
                   </button>
                 )}
 

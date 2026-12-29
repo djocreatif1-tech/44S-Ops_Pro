@@ -169,10 +169,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
-  // Filter sections and items based on search query
+  // Filter sections and items strictly by checked active modules (allowedTabs) and search query.
+  // Unchecked modules are completely hidden so each access level (Admin 1, Admin 2, Owner)
+  // only displays the exact modules checked for that account.
   const q = menuSearch.trim().toLowerCase();
   const filteredNavSections = navSections.map(sec => {
     const matchingItems = sec.items.filter(item => {
+      const isAllowed = isTabPermitted(userRole, item.id, authSession?.allowedTabs);
+      if (!isAllowed) return false;
       if (!q) return true;
       return (
         item.label.toLowerCase().includes(q) ||
@@ -182,6 +186,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     });
     return {
       ...sec,
+      badge: `${matchingItems.length} Modul`,
       items: matchingItems
     };
   }).filter(sec => sec.items.length > 0);
@@ -370,28 +375,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   {sec.items.map((item) => {
                     const Icon = item.icon;
                     const isActive = currentTab === item.id;
-                    const isAllowed = isTabPermitted(userRole, item.id, authSession?.allowedTabs);
 
                     return (
                       <button
                         key={item.id}
-                        onClick={() => handleItemClick(item.id, isAllowed)}
+                        onClick={() => handleItemClick(item.id, true)}
                         className={`w-full flex items-center gap-2.5 rounded-xl text-xs font-medium transition group relative touch-manipulation cursor-pointer ${
                           isCompactDensity ? 'px-2.5 py-1.5 text-[11px]' : 'px-3 py-2 text-xs'
                         } ${
                           isActive
                             ? 'bg-blue-600 text-white shadow-2xs font-semibold'
-                            : isAllowed
-                            ? item.highlight
-                              ? 'bg-amber-50/80 text-amber-900 hover:bg-amber-100/80 border border-amber-200/60 font-semibold'
-                              : 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900'
-                            : 'text-slate-400 bg-slate-50/50 hover:bg-slate-100/50 opacity-60'
+                            : item.highlight
+                            ? 'bg-amber-50/80 text-amber-900 hover:bg-amber-100/80 border border-amber-200/60 font-semibold'
+                            : 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900'
                         } ${isCollapsed ? 'justify-center px-2 py-2' : ''}`}
-                        title={
-                          !isAllowed
-                            ? `Terkunci: Role ${roleMeta.shortLabel} tidak memiliki izin ke menu ${item.label}`
-                            : item.label
-                        }
+                        title={item.label}
                       >
                         <Icon
                           className={`shrink-0 transition ${
@@ -399,19 +397,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           } ${
                             isActive
                               ? 'text-white'
-                              : isAllowed
-                              ? item.highlight
-                                ? 'text-amber-600'
-                                : 'text-slate-500 group-hover:text-slate-800'
-                              : 'text-slate-400'
+                              : item.highlight
+                              ? 'text-amber-600'
+                              : 'text-slate-500 group-hover:text-slate-800'
                           }`}
                         />
                         {!isCollapsed && (
                           <div className="flex items-center justify-between flex-1 truncate">
                             <span className="truncate">{item.label}</span>
-                            {!isAllowed && (
-                              <Lock className="w-3 h-3 text-slate-400 shrink-0 ml-1" />
-                            )}
                           </div>
                         )}
 
@@ -430,7 +423,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {filteredNavSections.length === 0 && (
           <div className="py-6 text-center text-xs text-slate-400">
-            Tidak ada menu yang sesuai &ldquo;{menuSearch}&rdquo;
+            {menuSearch
+              ? <>Tidak ada menu aktif yang sesuai &ldquo;{menuSearch}&rdquo;</>
+              : 'Belum ada modul aktif yang dicentang untuk akun ini.'}
           </div>
         )}
       </div>

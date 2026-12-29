@@ -1,0 +1,49 @@
+# 44S Ops_pro — Konfigurasi Apache / LiteSpeed untuk Niagahoster (hPanel)
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # 1. Paksa HTTPS (SSL)
+  RewriteCond %{HTTPS} off
+  RewriteRule ^(.*)$ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
+  # 2. Arahkan endpoint /api/gas langsung ke backend PHP MySQL
+  RewriteRule ^api/gas/?$ api/gas.php [L,QSA]
+
+  # 3. Izinkan file & folder asli (assets, api/gas.php, install.php)
+  RewriteCond %{REQUEST_FILENAME} -f [OR]
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteRule ^ - [L]
+
+  # 4. SPA Fallback ke index.html agar refresh halaman tidak 404
+  RewriteRule ^ index.html [L]
+</IfModule>
+
+# Blokir akses publik langsung ke file sensitif database & konfigurasi
+<FilesMatch "^(config\.php|config\.example\.php|schema\.sql|install\.lock|db\.php|\.env|\.git.*)$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+# Header keamanan dasar
+<IfModule mod_headers.c>
+  Header set X-Content-Type-Options "nosniff"
+  Header set X-Frame-Options "SAMEORIGIN"
+  Header set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
+
+# Cache aset statis Vite agar loading cepat
+<IfModule mod_expires.c>
+  ExpiresActive On
+  ExpiresByType text/css "access plus 1 year"
+  ExpiresByType application/javascript "access plus 1 year"
+  ExpiresByType image/png "access plus 1 year"
+  ExpiresByType image/jpeg "access plus 1 year"
+  ExpiresByType image/svg+xml "access plus 1 year"
+</IfModule>

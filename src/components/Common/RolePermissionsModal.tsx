@@ -13,25 +13,36 @@ import {
   Lock,
   ArrowRight
 } from 'lucide-react';
-import { UserRole } from '../../types';
-import { ROLE_DEFINITIONS, getRolePermissions } from '../../utils/permissions';
+import { UserRole, UserAccount } from '../../types';
+import { ROLE_DEFINITIONS, SYSTEM_MODULES, getRolePermissions, normalizeAllowedModules } from '../../utils/permissions';
 
 interface RolePermissionsModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentRole: UserRole;
   onSelectRole: (role: UserRole) => void;
+  users?: UserAccount[];
 }
 
 export const RolePermissionsModal: React.FC<RolePermissionsModalProps> = ({
   isOpen,
   onClose,
   currentRole,
-  onSelectRole
+  onSelectRole,
+  users = []
 }) => {
   const [selectedRoleTab, setSelectedRoleTab] = useState<UserRole>(currentRole);
 
   if (!isOpen) return null;
+
+  const getRoleAllowedTabs = (role: UserRole): string[] => {
+    const matched =
+      users.find(u => u && u.role === role && u.status === 'active' && Array.isArray(u.allowedTabs)) ||
+      users.find(u => u && u.role === role && Array.isArray(u.allowedTabs));
+    return matched && Array.isArray(matched.allowedTabs)
+      ? normalizeAllowedModules(matched.allowedTabs, role, true)
+      : getRolePermissions(role).allowedTabs;
+  };
 
   const currentMeta = ROLE_DEFINITIONS[selectedRoleTab] || ROLE_DEFINITIONS.owner;
 
@@ -61,7 +72,7 @@ export const RolePermissionsModal: React.FC<RolePermissionsModalProps> = ({
   ];
 
   const getMatrixCheck = (role: UserRole, rowKey: string): boolean => {
-    const perms = getRolePermissions(role);
+    const perms = getRolePermissions(role, getRoleAllowedTabs(role));
     switch (rowKey) {
       case 'dashboard':
         return perms.allowedTabs.includes('dashboard');
@@ -172,7 +183,9 @@ export const RolePermissionsModal: React.FC<RolePermissionsModalProps> = ({
                         </span>
                       )}
                     </div>
-                    <div className="text-[10px] text-slate-400 truncate">{meta.category}</div>
+                    <div className="text-[10px] text-slate-400 truncate">
+                      {meta.category} &bull; {getRoleAllowedTabs(r).length}/{SYSTEM_MODULES.length} Modul
+                    </div>
                   </div>
                 </button>
               );
